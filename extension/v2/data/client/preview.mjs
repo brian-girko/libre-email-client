@@ -25,17 +25,25 @@ async function fontScale() {
   return normalizeFontScale(res['ui.font.scale']);
 }
 
-function cardFor(uid) {
-  return [...el.children].find(node => Number(node.uid) === Number(uid)) ?? null;
+// Cards are identified by (folder, uid): all-folder search results can
+// carry the same numeric uid in two folders, and a body must always be
+// read from the message's OWN folder — the api's open-dir slot is never
+// trusted. `folder` (not `dir`) is the expando property on the card
+// element: `dir` is a reflected HTMLElement property (the HTML dir
+// attribute) and must not be clobbered.
+function cardFor(dir, uid) {
+  return [...el.children].find(node =>
+    (node.folder ?? null) === (dir ?? null) && Number(node.uid) === Number(uid)) ?? null;
 }
 
-function add(accountId, uid) {
-  if (cardFor(uid)) {
+function add(accountId, dir, uid) {
+  if (cardFor(dir, uid)) {
     return;
   }
   const card = document.createElement('email-view');
   card.uid = uid;
-  card.color = list.starColor(uid);
+  card.folder = dir ?? null;
+  card.color = list.starColor(dir, uid);
   el.append(card);
   (async () => {
     try {
@@ -45,14 +53,14 @@ function add(accountId, uid) {
     catch {}
     try {
       const api = await getMailApi(accountId);
-      const raw = await api.readFile(uid);
-      if (cardFor(uid) !== card) {
+      const raw = await api.readFile(uid, dir);
+      if (cardFor(dir, uid) !== card) {
         return;
       }
       card.raw = raw;
     }
     catch (e) {
-      if (cardFor(uid) !== card) {
+      if (cardFor(dir, uid) !== card) {
         return;
       }
       card.fail(e?.message || String(e));
@@ -60,8 +68,8 @@ function add(accountId, uid) {
   })();
 }
 
-function remove(uid) {
-  cardFor(uid)?.remove();
+function remove(dir, uid) {
+  cardFor(dir, uid)?.remove();
 }
 
 function clear() {
@@ -70,11 +78,14 @@ function clear() {
   }
 }
 
-function showAll(accountId, uids) {
+function showAll(accountId, targets) {
   clear();
-  for (const uid of uids) {
-    if (uid != null) {
-      add(accountId, uid);
+  // one {dir, uids} group per folder the previewed rows came from
+  for (const {dir, uids} of Array.isArray(targets) ? targets : []) {
+    for (const uid of uids ?? []) {
+      if (uid != null) {
+        add(accountId, dir, uid);
+      }
     }
   }
 }
@@ -87,21 +98,24 @@ function init(element, listView, dirsView) {
     if (uid == null) {
       return;
     }
-    remove(uid);
+    // the card that emitted the event is the target — its folder scopes
+    // the removal
+    remove(e.target?.folder ?? null, uid);
   });
   el.addEventListener('clear', () => {
     clear();
   });
   list.addEventListener('email-preview', e => {
-    const {accountId, uids} = e.detail ?? {};
-    if (accountId == null || !Array.isArray(uids)) {
+    const {accountId, targets} = e.detail ?? {};
+    if (accountId == null || !Array.isArray(targets)) {
       return;
     }
-    showAll(accountId, uids);
+    showAll(accountId, targets);
   });
   list.addEventListener('email-gone', e => {
-    for (const uid of e.detail?.uids ?? []) {
-      remove(uid);
+    const {dir, uids} = e.detail ?? {};
+    for (const uid of uids ?? []) {
+      remove(dir, uid);
     }
   });
   el.addEventListener('star', e => {
@@ -110,7 +124,7 @@ function init(element, listView, dirsView) {
       return;
     }
     list.dispatchEvent(new CustomEvent('star', {
-      detail: {uids: [detail.uid], color: detail.color},
+      detail: {dir: e.target?.folder ?? null, uids: [detail.uid], color: detail.color},
       bubbles: true,
       composed: true
     }));
@@ -121,7 +135,7 @@ function init(element, listView, dirsView) {
       return;
     }
     list.dispatchEvent(new CustomEvent(type, {
-      detail: {uids: [uid]},
+      detail: {dir: e.target?.folder ?? null, uids: [uid]},
       bubbles: true,
       composed: true
     }));
@@ -129,10 +143,11 @@ function init(element, listView, dirsView) {
   el.addEventListener('trash', forwardMove('trash'));
   el.addEventListener('archive', forwardMove('archive'));
   list.addEventListener('flags-applied', e => {
-    for (const uid of e.detail?.uids ?? []) {
-      const card = cardFor(uid);
+    const {dir, uids} = e.detail ?? {};
+    for (const uid of uids ?? []) {
+      const card = cardFor(dir, uid);
       if (card) {
-        card.color = list.starColor(uid);
+        card.color = list.starColor(dir, uid);
       }
     }
   });
@@ -148,24 +163,24 @@ function init(element, listView, dirsView) {
 // filename; 'change' events are never routed here), so the body/iframe is
 // never re-parsed: readFlags() touches only the toolbar; a gone message
 // closes the card. A closed card is a no-op; a transient read failure
-// leaves the card as it is.
-async function refresh(accountId, uid) {
-  if (accountId == null || uid == null) {
+// leaves the card as it is. The flags are read from the card's OWN folder.
+async function refresh(accountId, dir, uid) {
+  if (accountId == null || dir == null || uid == null) {
     return;
   }
-  const card = cardFor(uid);
+  const card = cardFor(dir, uid);
   if (!card) {
     return;
   }
   let flags;
   try {
     const api = await getMailApi(accountId);
-    flags = await api.readFlags(uid);
+    flags = await api.readFlags(uid, dir);
   }
   catch {
     return;   // no dir open / transient read failure: keep what we have
   }
-  if (cardFor(uid) !== card) {
+  if (cardFor(dir, uid) !== card) {
     return;   // the card closed while the read ran
   }
   if (flags == null) {

@@ -262,6 +262,15 @@ async function buildApi(accountId) {
  */
 export function apiForStore(store, accountId) {
   let selected = null;
+  // openDir() generation, bumped SYNCHRONOUSLY at call time. openDir awaits
+  // the folder-list read before it commits `selected`, so two racing calls
+  // can complete out of order — without the stamp, the older call's late
+  // completion would overwrite the newer call's folder and every
+  // selection-bound read/mutation would silently target the wrong folder.
+  // A completion whose generation is no longer current retires quietly:
+  // the newer call owns the slot and the caller (list.mjs's token guard)
+  // discards its result anyway.
+  let openGeneration = 0;
   // single-slot delta cache for listThreadsDelta(): the folder's last read
   // rows (uid → folderRows row shape, meta included). Lives per memoized api;
   // a re-granted handle builds a fresh instance, so invalidation comes free.
@@ -313,11 +322,17 @@ export function apiForStore(store, accountId) {
     },
 
     async openDir(name) {
+      const gen = ++openGeneration;
       // '/'-typed names (a saved tree state from before the delimiter
       // stamp, or a hand-typed path) map onto the account's hierarchy
       // spelling — 'Zoo/Test' opens the mirror of server 'Zoo.Test'
       const wanted = normalizeFolderPath(name, store.delimiter);
       const exists = (await store.listFolders()).some(f => f === wanted);
+      if (gen !== openGeneration) {
+        // a newer openDir() started while the folder list was read: it owns
+        // the selection — this stale completion touches nothing
+        return {exists: 0, uidvalidity: 0, uidnext: 0, unseen: 0, stale: true};
+      }
       if (!exists) {
         const err = new Error('no such mailbox: ' + name);
         err.code = 'mirror';
@@ -336,13 +351,13 @@ export function apiForStore(store, accountId) {
     },
 
     /**
-     * Rows of the open dir (or an explicit fromUid/toUid range), newest uid
-     * first, \\Deleted rows gone. Headers come from the persistent index
-     * (subset reads never prune it).
+     * Rows of the given folder (default: the open dir; or an explicit
+     * fromUid/toUid range), newest uid first, \\Deleted rows gone. Headers
+     * come from the persistent index (subset reads never prune it).
      */
-    async listFiles({page = 0, pageSize = 20, fromUid, toUid} = {}) {
-      if (!selected) throw new Error('openDir() first');
-      let rows = (await folderRows(store, accountId, selected)).rows;
+    async listFiles({page = 0, pageSize = 20, fromUid, toUid, folder = selected} = {}) {
+      const source = folderOrSelected(folder);
+      let rows = (await folderRows(store, accountId, source)).rows;
       if (fromUid != null) {
         const lo = Number(fromUid);
         const hi = toUid != null ? Number(toUid) : lo;
@@ -353,26 +368,29 @@ export function apiForStore(store, accountId) {
     },
 
     /**
-     * Conversations of the open dir, newest thread first (threads.mjs).
-     * A full-folder read: the index prunes against it, and the first read
-     * of a cold folder parses every header — report {done, total} through
-     * `onProgress` so the view can show the indexing progress.
+     * Conversations of the given folder (default: the open dir), newest
+     * thread first (threads.mjs). A full-folder read: the index prunes
+     * against it, and the first read of a cold folder parses every header —
+     * report {done, total} through `onProgress` so the view can show the
+     * indexing progress. Every thread is stamped with its folder (`dir`) —
+     * the row identity the views and events carry around, so a caller never
+     * has to trust the mutable open-dir slot.
      */
-    async listThreads({onProgress = null} = {}) {
-      if (!selected) throw new Error('openDir() first');
-      const {rows} = await folderRows(store, accountId, selected);
+    async listThreads({folder = selected, onProgress = null} = {}) {
+      const source = folderOrSelected(folder);
+      const {rows} = await folderRows(store, accountId, source);
       const threads = groupThreads(await withMeta(rows, store, {prune: true, onProgress}));
       // seed the delta cache from the full read: the rows are fresh,
       // meta-parsed folderRows shape — the next delta only diffs. Eager is
       // fine here (unlike the delta path): these rows are the disk truth
       // itself, so a caller discarding this load() loses nothing.
-      const uidvalidity = Number(await store.readUidValidity(selected)) || 0;
+      const uidvalidity = Number(await store.readUidValidity(source)) || 0;
       dirCache = {
-        folder: selected,
+        folder: source,
         uidvalidity,
         rows: new Map(rows.map(row => [row.uid, row])),
       };
-      return threads;
+      return withDir(threads, source);
     },
 
     /**
@@ -391,20 +409,24 @@ export function apiForStore(store, accountId) {
      * holding the newest token may call it). A folder change, uidvalidity
      * change or a cold cache falls back to the full read (whose rows
      * arrive behind the same commit shape). commit is null when
-     * changed:false — nothing to install.
+     * changed:false — nothing to install. The folder defaults to the open
+     * dir but is resolved once, up front, and passed explicitly by the
+     * view (list.mjs sync()).
      */
-    async listThreadsDelta() {
-      if (!selected) throw new Error('openDir() first');
-      const local = await store.listLocal(selected);
-      const uidvalidity = Number(await store.readUidValidity(selected)) || 0;
+    async listThreadsDelta({folder = selected} = {}) {
+      const source = folderOrSelected(folder);
+      const local = await store.listLocal(source);
+      const uidvalidity = Number(await store.readUidValidity(source)) || 0;
       const cache = dirCache;
-      const freshSheet = !local || cache?.folder !== selected ||
+      const freshSheet = !local || cache?.folder !== source ||
         (uidvalidity && cache?.uidvalidity && uidvalidity !== cache.uidvalidity);
       // installs the reconciled rows this read produced; captured locally so
-      // a late call can never overwrite a NEWER read's cache state
+      // a late call can never overwrite a NEWER read's cache state (the
+      // folder is resolved once, up front — a completion never re-reads the
+      // mutable open-dir slot)
       const commitInto = rows => {
         dirCache = {
-          folder: selected,
+          folder: source,
           uidvalidity,
           rows: new Map(rows.map(row => [row.uid, row])),
         };
@@ -414,14 +436,14 @@ export function apiForStore(store, accountId) {
         // 'no such mailbox' openDir() raises (err.code 'mirror') so the
         // page shows the tree's replacement flow, never a silent clear
         if (!local) {
-          const err = new Error('no such mailbox: ' + selected);
+          const err = new Error('no such mailbox: ' + source);
           err.code = 'mirror';
           throw err;
         }
-        const rows = await deltaRows(local, selected, store);
+        const rows = await deltaRows(local, source, store);
         return {
           changed: true,
-          threads: groupThreads(rows),
+          threads: withDir(groupThreads(rows), source),
           added: [],
           removed: [],
           flagged: [],
@@ -479,7 +501,7 @@ export function apiForStore(store, accountId) {
           if (!entry) {
             continue;   // raced away between sweep and read — next call retruths
           }
-          const row = skeletonRow(entry, selected);
+          const row = skeletonRow(entry, source);
           row.flags = live.get(uid);   // sameSet-reconciled copy
           fresh.push(row);
         }
@@ -491,7 +513,7 @@ export function apiForStore(store, accountId) {
       const rows = [...next.values()].sort((a, b) => b.uid - a.uid);
       return {
         changed: true,
-        threads: groupThreads(rows),
+        threads: withDir(groupThreads(rows), source),
         added,
         removed: removedUids,
         flagged: touched,
@@ -504,15 +526,16 @@ export function apiForStore(store, accountId) {
     },
 
     /**
-     * Flags of one message of the open dir — the maildir filename truth,
-     * no content read. null when the uid no longer lists (purged, \Deleted
-     * or moved to another folder): folderRows() keeps those rows out.
-     * The preview's fs-event refresh runs on this alone — flag truth
-     * lives in the filename, so the body never needs a re-read.
+     * Flags of one message of the given folder (default: the open dir) —
+     * the maildir filename truth, no content read. null when the uid no
+     * longer lists (purged, \\Deleted or moved to another folder):
+     * folderRows() keeps those rows out. The preview's fs-event refresh
+     * runs on this alone — flag truth lives in the filename, so the body
+     * never needs a re-read.
      */
-    async readFlags(uid) {
-      if (!selected) throw new Error('openDir() first');
-      const {rows} = await folderRows(store, accountId, selected);
+    async readFlags(uid, folder = selected) {
+      const source = folderOrSelected(folder);
+      const {rows} = await folderRows(store, accountId, source);
       const row = rows.find(r => r.uid === Number(uid));
       return row ? [...row.flags] : null;
     },
@@ -555,12 +578,12 @@ export function apiForStore(store, accountId) {
     // move    → the file renames into the target folder keeping its uid —
     //           the sync engine reads the FMD5 mismatch as a pending move
 
-    async setFlags(uids, addFlags, removeFlags) {
-      if (!selected) throw new Error('openDir() first');
+    async setFlags(uids, addFlags, removeFlags, folder = selected) {
+      const source = folderOrSelected(folder);
       const wanted = new Set((uids ?? []).map(Number));
       const add = (addFlags ?? []).map(String);
       const remove = (removeFlags ?? []).map(String);
-      const {rows} = await folderRows(store, accountId, selected);
+      const {rows} = await folderRows(store, accountId, source);
       let touched = false;
       const touchedUids = [];
       for (const row of rows) {
@@ -574,7 +597,7 @@ export function apiForStore(store, accountId) {
         if (sameSet(next, row.flags)) {
           continue;
         }
-        await store.renameMessage(selected, row.entry, {flags: next});
+        await store.renameMessage(source, row.entry, {flags: next});
         touched = true;
         touchedUids.push(row.uid);
       }
@@ -582,7 +605,7 @@ export function apiForStore(store, accountId) {
         reportEdit({
           accountId,
           uids: touchedUids,
-          srcDir: selected,
+          srcDir: source,
           addFlags: add,
           removeFlags: remove
         });
@@ -617,22 +640,22 @@ export function apiForStore(store, accountId) {
       return candidates.length;
     },
 
-    async deleteMessages(uids) {
-      if (!selected) throw new Error('openDir() first');
+    async deleteMessages(uids, folder = selected) {
+      const source = folderOrSelected(folder);
       const wanted = new Set((uids ?? []).map(Number));
-      const {rows} = await folderRows(store, accountId, selected);
+      const {rows} = await folderRows(store, accountId, source);
       const candidates = rows.filter(r => wanted.has(r.uid));
       if (!candidates.length) {
         throw new Error('delete: messages are no longer in the local folder');
       }
       for (const row of candidates) {
         const flags = [...row.flags.filter(f => f !== '\\Deleted'), '\\Deleted'];
-        await store.renameMessage(selected, row.entry, {flags});
+        await store.renameMessage(source, row.entry, {flags});
       }
       reportEdit({
         accountId,
         uids: candidates.map(r => r.uid),
-        srcDir: selected,
+        srcDir: source,
         addFlags: ['\\Deleted']
       });
       return candidates.length;
@@ -802,6 +825,14 @@ function summarize(rows) {
     date: r.date,
     size: null,
   }));
+}
+
+// Stamp each ThreadSummary with the folder it came from — the row identity
+// every view and event carries (search results arrive pre-stamped by
+// listThreadsFromRows; folder reads stamp here). A view acting on a row
+// then always names an explicit folder, never the mutable open-dir slot.
+function withDir(threads, folder) {
+  return (Array.isArray(threads) ? threads : []).map(t => ({...t, dir: folder}));
 }
 
 function sameSet(a, b) {

@@ -101,7 +101,11 @@ export function flattenThreads(threads) {
         flagged: flags.includes('\\Flagged'),
         subject: item.subject || thread.subject || '',
         from: item.from || thread.from || '',
-        date: item.date || thread.date || ''
+        date: item.date || thread.date || '',
+        // the row's folder identity rides along: all-folder search results
+        // span folders, and every event built from a row must name the
+        // message's own folder
+        dir: thread.dir ?? null
       });
     }
   }

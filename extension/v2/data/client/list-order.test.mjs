@@ -100,6 +100,8 @@ const titles = rows => rows.map(t => t.uids.join('/'));
     'conversation order preserved, messages in conversation order');
   assert.deepEqual(flat.map(t => t.unread), [0, 1, 0, 1], 'per-message unread derived from flags');
   assert.equal(flattenThreads(flat).length, 4, 'flattening flat rows is a no-op');
+  assert.deepEqual(flat.map(t => t.dir), [null, null, null, null],
+    'folderless threads flatten with a null dir (folder views stamp their own)');
   const beta = flat[1];
   assert.equal(beta.subject, 'Re: beta', 'message subject wins');
   assert.equal(beta.date, 'Wed, 04 Nov 2026 10:00:00 +0000', 'message date wins');
@@ -112,7 +114,27 @@ const titles = rows => rows.map(t => t.uids.join('/'));
   assert.deepEqual(byDate.map(t => t.uids[0]), [5, 9, 7, 3]);
 }
 
-// ---- 8. helpers ------------------------------------------------------------
+// ---- 8. flattenThreads carries the folder identity through ------------------
+{
+  const flat = flattenThreads([
+    {
+      uids: [3, 9], count: 2, unread: 1, flagged: false,
+      subject: 'beta', from: 'Zed <zed@example.com>',
+      date: 'Wed, 04 Nov 2026 10:00:00 +0000',
+      dir: 'Archive',
+      messages: [
+        {uid: 3, flags: ['\\Seen'], subject: 'beta', from: 'a@example.com', date: 'Sun, 01 Nov 2026 10:00:00 +0000'},
+        {uid: 9, flags: [], subject: 'Re: beta', from: 'b@example.com', date: 'Wed, 04 Nov 2026 10:00:00 +0000'}
+      ]
+    }
+  ]);
+  assert.deepEqual(flat.map(t => t.dir), ['Archive', 'Archive'],
+    'each pseudo-row keeps its thread\'s folder — all-folder search ' +
+    'results span folders and every event must name the right one');
+  assert.deepEqual(flat.map(t => t.uids[0]), [3, 9]);
+}
+
+// ---- 9. helpers ------------------------------------------------------------
 {
   assert.ok(SORT_MODES.includes('date-desc'), 'date-desc is a known mode');
   assert.deepEqual(rowKey({uids: [3, 9]}), 3);

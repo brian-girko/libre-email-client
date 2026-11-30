@@ -33,6 +33,18 @@ function hasFlag(flags, name) {
   return Array.isArray(flags) && flags.some(f => String(f).toLowerCase() === name.toLowerCase());
 }
 
+// Composite identity of one message: folder + uid. Every row carries the
+// folder it came from (`dir`, stamped by the data layer — search results
+// span folders), and two folders can hold the same numeric uid, so a uid
+// alone is not an identity.
+const keyOf = (dir, uid) => (dir == null ? '' : String(dir)) + '\u0000' + Number(uid);
+
+// DOM-node key matching the builder keys: thread rows by folder+data-key,
+// message rows by folder+data-uid.
+const domKeyOf = node => (node.classList.contains('thread') ? 't' : 'm') +
+  (node.dataset.dir ?? '') + '\u0000' +
+  (node.classList.contains('thread') ? node.dataset.key : node.dataset.uid);
+
 // Display path for folder pickers: the raw server-spelled name, no
 // translation. Folder names spell hierarchy with the account's own
 // delimiter everywhere (the sync combo, the engine logs, the dirty
@@ -770,11 +782,7 @@ class ListView extends HTMLElement {
         if (!this.#selected.size || this.#busy) {
           return;
         }
-        this.dispatchEvent(new CustomEvent(button.dataset.action, {
-          detail: {uids: [...this.#selected]},
-          bubbles: true,
-          composed: true
-        }));
+        this.#dispatchAction(button.dataset.action);
       });
     }
     // refresh: independent of the selection, always clickable
@@ -798,7 +806,7 @@ class ListView extends HTMLElement {
       else if (e.key === 'Enter' && this.#selected.size) {
         e.preventDefault();
         this.dispatchEvent(new CustomEvent('preview', {
-          detail: {uids: [...this.#selected]},
+          detail: {targets: this.#selectedTargets()},
           bubbles: true,
           composed: true
         }));
@@ -956,21 +964,28 @@ class ListView extends HTMLElement {
   // position survive; no loading state is shown.
   sync(rows) {
     const next = Array.isArray(rows) ? rows : [];
-    const oldUids = new Set();
-    for (const thread of this.#rows) {
-      for (const uid of thread.uids) {
-        oldUids.add(Number(uid));
-      }
-    }
+    // composite presence keys (dir + uid): a folder view is single-dir, but
+    // the identity stays folder-scoped end to end
     const present = new Set();
     for (const thread of next) {
+      const dir = thread.dir ?? null;
       for (const uid of thread.uids) {
-        present.add(Number(uid));
+        present.add(keyOf(dir, uid));
       }
     }
-    const gone = [...oldUids].filter(uid => !present.has(uid));
-    this.#selected = new Set([...this.#selected].filter(uid => present.has(Number(uid))));
-    const keys = new Set(next.map(thread => thread.uids[0]));
+    const gone = new Set();
+    let goneDir = null;
+    for (const thread of this.#rows) {
+      const dir = thread.dir ?? null;
+      goneDir ??= dir;
+      for (const uid of thread.uids) {
+        if (!present.has(keyOf(dir, uid))) {
+          gone.add(Number(uid));
+        }
+      }
+    }
+    this.#selected = new Set([...this.#selected].filter(key => present.has(key)));
+    const keys = new Set(next.map(thread => keyOf(thread.dir, thread.uids[0])));
     this.#expanded = new Set([...this.#expanded].filter(key => keys.has(key)));
     this.#rows = next;
     this.#mode = 'ready';
@@ -985,9 +1000,11 @@ class ListView extends HTMLElement {
     // (#applyFilter); the user's subsequent toggles remain authoritative.
     this.#syncDom();
     this.scrollTop = scrollTop;
-    if (gone.length) {
+    if (gone.size) {
+      // the gone rows' folder rides along (folder mode only — sync is
+      // search-guarded) so the preview pane closes the right cards
       this.dispatchEvent(new CustomEvent('email-gone', {
-        detail: {uids: gone},
+        detail: {dir: goneDir, uids: [...gone]},
         bubbles: true,
         composed: true
       }));
@@ -1015,7 +1032,7 @@ class ListView extends HTMLElement {
     const desired = [];
     for (const thread of this.#rows) {
       desired.push({thread, item: null});
-      if (this.#expanded.has(thread.uids[0])) {
+      if (this.#expanded.has(keyOf(thread.dir, thread.uids[0]))) {
         const messages = this.#unreadOnly
           ? thread.messages.filter(item => !hasFlag(item.flags, '\\Seen'))
           : thread.messages;
@@ -1029,24 +1046,27 @@ class ListView extends HTMLElement {
 
   #syncDomRows(desired) {
     // the currently rendered rows, keyed the way the builders key them:
-    // thread rows by data-key (uids[0]), message rows by data-uid
+    // thread rows by data-key (uids[0]), message rows by data-uid — both
+    // folder-scoped (search results can repeat a uid across folders)
     const have = new Map();
     for (const node of this.#grid.children) {
-      have.set(node.classList.contains('thread')
-        ? 't' + node.dataset.key
-        : 'm' + node.dataset.uid, node);
+      have.set(domKeyOf(node), node);
     }
     const active = this.shadowRoot.activeElement?.closest?.('.row');
-    const activeKey = active
-      ? (active.classList.contains('thread')
-        ? 't' + active.dataset.key
-        : 'm' + active.dataset.uid)
+    const activeDir = active?.dataset.dir || null;
+    const activeKey = active?.classList.contains('thread')
+      ? active?.dataset.key ?? null
+      : null;
+    const activeUid = active && !active.classList.contains('thread')
+      ? active?.dataset.uid ?? null
       : null;
     // leftover nodes that no desired row claims
     const spare = new Map(have);
     let cursor = this.#grid.firstChild;
     for (const d of desired) {
-      const key = d.item ? 'm' + d.item.uid : 't' + d.thread.uids[0];
+      const key = d.item
+        ? 'm' + (d.thread.dir ?? '') + '\u0000' + d.item.uid
+        : 't' + (d.thread.dir ?? '') + '\u0000' + d.thread.uids[0];
       let node = spare.get(key) ?? null;
       if (node) {
         spare.delete(key);
@@ -1078,11 +1098,11 @@ class ListView extends HTMLElement {
       node.remove();
     }
     // focus restore: the #rerenderKeepingFocus contract without the rerender
-    if (activeKey) {
-      const again = activeKey.startsWith('t')
-        ? this.#grid.querySelector('.row.thread[data-key="' + activeKey.slice(1) + '"]')
-        : this.#grid.querySelector('.row.sub[data-uid="' + activeKey.slice(1) + '"]');
-      again?.focus({preventScroll: true});
+    if (activeKey != null) {
+      this.#findThreadRow(activeDir, activeKey)?.focus({preventScroll: true});
+    }
+    else if (activeUid != null) {
+      this.#findSubRow(activeDir, activeUid)?.focus({preventScroll: true});
     }
     this.#updateActions();
   }
@@ -1092,14 +1112,14 @@ class ListView extends HTMLElement {
   // would rebuild.
   #rowIsCurrent(d, node) {
     return d.item
-      ? this.#msgRowCurrent(d.item, node)
+      ? this.#msgRowCurrent(d.thread, d.item, node)
       : this.#threadRowCurrent(d.thread, node);
   }
 
   #threadRowCurrent(thread, node) {
     const unread = thread.unread > 0;
     const checked = this.#threadChecked(thread);
-    const expanded = this.#expanded.has(thread.uids[0]);
+    const expanded = this.#expanded.has(keyOf(thread.dir, thread.uids[0]));
     const star = node.querySelector('.star');
     const tcount = node.querySelector('.tcount');
     return String(node.dataset.uids ?? '') === thread.uids.join(',')
@@ -1114,10 +1134,10 @@ class ListView extends HTMLElement {
       && node.getAttribute('aria-selected') === String(checked);
   }
 
-  #msgRowCurrent(item, node) {
+  #msgRowCurrent(thread, item, node) {
     const unread = !hasFlag(item.flags, '\\Seen');
-    const checked = this.#selected.has(Number(item.uid));
-    const failed = this.#failures.has(Number(item.uid));
+    const checked = this.#selected.has(keyOf(thread.dir, item.uid));
+    const failed = this.#failures.has(keyOf(thread.dir, item.uid));
     const star = node.querySelector('.star');
     return node.classList.contains('unread') === unread
       && node.classList.contains('checked') === checked
@@ -1420,12 +1440,15 @@ class ListView extends HTMLElement {
     }
   }
 
-  applyFlags(uids, addFlags, removeFlags) {
+  applyFlags(dir, uids, addFlags, removeFlags) {
     const add = Array.isArray(addFlags) ? addFlags.map(String) : [];
     const remove = Array.isArray(removeFlags) ? removeFlags.map(String) : [];
     const wanted = new Set((Array.isArray(uids) ? uids : []).map(Number));
-    const touched = [];
+    const touchedByDir = new Map();
     for (const thread of this.#rows) {
+      if ((thread.dir ?? null) !== (dir ?? null)) {
+        continue;
+      }
       let hit = false;
       for (const item of thread.messages) {
         if (!wanted.has(Number(item.uid))) {
@@ -1444,19 +1467,26 @@ class ListView extends HTMLElement {
       if (!hit) {
         continue;
       }
-      touched.push(...thread.messages.filter(m => wanted.has(Number(m.uid))).map(m => m.uid));
+      const touched = thread.messages.filter(m => wanted.has(Number(m.uid))).map(m => Number(m.uid));
+      let list = touchedByDir.get(thread.dir ?? null);
+      if (!list) {
+        touchedByDir.set(thread.dir ?? null, list = []);
+      }
+      list.push(...touched);
       thread.unread = thread.messages.filter(m => !hasFlag(m.flags, '\\Seen')).length;
       thread.flagged = thread.messages.some(m => hasFlag(m.flags, '\\Flagged'));
       this.#syncThreadDom(thread);
     }
-    if (touched.length && this.#unreadOnly) {
+    if (touchedByDir.size && this.#unreadOnly) {
       // messages just marked read must drop out of the unread-only view at
       // once (and come back on rollback); #rows keeps them either way
       this.#rerenderKeepingFocus();
     }
-    if (touched.length) {
+    // one event per folder: the preview pane matches its cards by
+    // (dir, uid), and a search selection can span folders
+    for (const [touchedDir, uids] of touchedByDir) {
       this.dispatchEvent(new CustomEvent('flags-applied', {
-        detail: {uids: touched},
+        detail: {dir: touchedDir, uids},
         bubbles: true,
         composed: true
       }));
@@ -1464,8 +1494,9 @@ class ListView extends HTMLElement {
   }
 
   #syncThreadDom(thread) {
+    const dir = thread.dir ?? null;
     const key = thread.uids[0];
-    const row = this.#grid.querySelector('.row.thread[data-key="' + key + '"]');
+    const row = this.#findThreadRow(dir, key);
     if (row) {
       row.classList.toggle('unread', thread.unread > 0);
       const star = row.querySelector('.star');
@@ -1479,7 +1510,7 @@ class ListView extends HTMLElement {
       }
     }
     for (const item of thread.messages) {
-      const sub = this.#grid.querySelector('.row.sub[data-uid="' + item.uid + '"]');
+      const sub = this.#findSubRow(dir, item.uid);
       if (sub) {
         sub.classList.toggle('unread', !hasFlag(item.flags, '\\Seen'));
         const star = sub.querySelector('.star');
@@ -1490,25 +1521,54 @@ class ListView extends HTMLElement {
     }
   }
 
-  isFlagged(uid) {
-    const item = this.#findMsg(uid);
+  // Row lookups by composite identity (folder + uid/key): search results
+  // can render the same numeric uid for two different folders, so a
+  // data-uid-only query could patch (or focus) the wrong folder's row.
+  #findThreadRow(dir, key) {
+    const wanted = String(key);
+    for (const node of this.#grid.children) {
+      if (node.classList.contains('thread') && node.dataset.key === wanted &&
+          (node.dataset.dir ?? '') === (dir ?? '')) {
+        return node;
+      }
+    }
+    return null;
+  }
+
+  #findSubRow(dir, uid) {
+    const wanted = String(Number(uid));
+    for (const node of this.#grid.children) {
+      if (node.classList.contains('sub') && node.dataset.uid === wanted &&
+          (node.dataset.dir ?? '') === (dir ?? '')) {
+        return node;
+      }
+    }
+    return null;
+  }
+
+  isFlagged(dir, uid) {
+    const item = this.#findMsg(dir, uid);
     return !!item && hasFlag(item.flags, '\\Flagged');
   }
 
-  starColor(uid) {
-    const item = this.#findMsg(uid);
+  starColor(dir, uid) {
+    const item = this.#findMsg(dir, uid);
     return item ? starColorOf(item.flags) : 0;
   }
 
-  isRead(uid) {
-    const item = this.#findMsg(uid);
+  isRead(dir, uid) {
+    const item = this.#findMsg(dir, uid);
     return !!item && hasFlag(item.flags, '\\Seen');
   }
 
-  #findMsg(uid) {
+  #findMsg(dir, uid) {
+    const wanted = Number(uid);
     for (const thread of this.#rows) {
+      if ((thread.dir ?? null) !== (dir ?? null)) {
+        continue;
+      }
       for (const item of thread.messages) {
-        if (Number(item.uid) === Number(uid)) {
+        if (Number(item.uid) === wanted) {
           return item;
         }
       }
@@ -1517,27 +1577,26 @@ class ListView extends HTMLElement {
   }
 
   // Mark rows whose native save failed: the message stays visible (it is
-  // still on the server) and gets tagged with the reason.
-  markRowError(uids, message) {
+  // still on the server) and gets tagged with the reason. `dir` scopes the
+  // marker to the rows' own folder (search results can share uids).
+  markRowError(dir, uids, message) {
     const wanted = (Array.isArray(uids) ? uids : []).map(Number);
-    let visible = false;
     for (const uid of wanted) {
-      this.#failures.set(uid, String(message ?? 'save failed'));
-      const row = this.#grid.querySelector('.row.sub[data-uid="' + uid + '"]');
+      this.#failures.set(keyOf(dir, uid), String(message ?? 'save failed'));
+      const row = this.#findSubRow(dir, uid);
       if (row) {
-        this.#applyFailure(row, uid, false);
+        this.#applyFailure(row, dir, uid, false);
       }
     }
     // rows may be hidden (collapsed thread, unseen-only view): rebuild and
     // #msgRow re-applies the stored marker
-    if (this.#mode === 'ready' && wanted.some(uid =>
-      !this.#grid.querySelector('.row.sub[data-uid="' + uid + '"]'))) {
+    if (this.#mode === 'ready' && wanted.some(uid => !this.#findSubRow(dir, uid))) {
       this.#rerenderKeepingFocus();
     }
   }
 
-  #applyFailure(row, uid, fromRender) {
-    const message = this.#failures.get(Number(uid));
+  #applyFailure(row, dir, uid, fromRender) {
+    const message = this.#failures.get(keyOf(dir, uid));
     if (message == null) {
       return;
     }
@@ -1551,17 +1610,53 @@ class ListView extends HTMLElement {
     }
   }
 
-  // Replace the whole selection with exactly the given uids: everything
-  // previously checked is unchecked, the given uids are checked. Used by
-  // double-click/Enter so the open/previewed email is also the only one
-  // selected.
-  #selectOnly(uids) {
-    this.#selected = new Set((Array.isArray(uids) ? uids : []).map(Number));
+  // The selected uids grouped by the folder their rows came from — one
+  // {dir, uids} target per folder (all-folder search spans folders; a
+  // folder view is trivially one group). Action and preview events carry
+  // these targets so the host acts on every message in ITS OWN folder,
+  // never in whichever folder the view happens to show.
+  #selectedTargets() {
+    const byDir = new Map();
+    for (const thread of this.#rows) {
+      const dir = thread.dir ?? null;
+      const hit = thread.messages
+        .filter(item => this.#selected.has(keyOf(dir, item.uid)))
+        .map(item => Number(item.uid));
+      if (!hit.length) {
+        continue;
+      }
+      let list = byDir.get(dir);
+      if (!list) {
+        byDir.set(dir, list = []);
+      }
+      list.push(...hit);
+    }
+    return [...byDir].map(([dir, uids]) => ({dir, uids}));
+  }
+
+  #dispatchAction(action) {
+    for (const {dir, uids} of this.#selectedTargets()) {
+      this.dispatchEvent(new CustomEvent(action, {
+        detail: {dir, uids},
+        bubbles: true,
+        composed: true
+      }));
+    }
+  }
+
+  // Replace the whole selection with exactly the given uids (of ONE folder —
+  // #open previews a single thread): everything previously checked is
+  // unchecked, the given uids are checked. Used by double-click/Enter so
+  // the open/previewed email is also the only one selected.
+  #selectOnly(thread, uids) {
+    const dir = thread.dir ?? null;
+    this.#selected = new Set((Array.isArray(uids) ? uids : []).map(uid => keyOf(dir, uid)));
     for (const row of this.#grid.querySelectorAll('.row')) {
+      const rowDir = row.dataset.dir || null;
       const rowUids = row.classList.contains('thread')
         ? String(row.dataset.uids || '').split(',').filter(Boolean).map(Number)
-        : [Number(row.dataset.uid)];
-      const checked = rowUids.length > 0 && rowUids.every(uid => this.#selected.has(uid));
+        : (row.dataset.uid != null ? [Number(row.dataset.uid)] : []);
+      const checked = rowUids.length > 0 && rowUids.every(uid => this.#selected.has(keyOf(rowDir, uid)));
       row.classList.toggle('checked', checked);
       row.setAttribute('aria-selected', String(checked));
       const input = row.querySelector('input');
@@ -1576,11 +1671,12 @@ class ListView extends HTMLElement {
   // Open/preview: one or several messages (a whole conversation) as cards in
   // the preview pane. First the selection collapses to exactly these uids
   // (everything previously checked is unchecked), then the host marks them
-  // read and shows them.
-  #open(uids) {
-    this.#selectOnly(uids);
+  // read and shows them. The event carries the rows' own folder so the
+  // bodies are read from the right place.
+  #open(thread, uids) {
+    this.#selectOnly(thread, uids);
     this.dispatchEvent(new CustomEvent('preview', {
-      detail: {uids: [...uids]},
+      detail: {targets: [{dir: thread.dir ?? null, uids: uids.map(Number)}]},
       bubbles: true,
       composed: true
     }));
@@ -1590,7 +1686,7 @@ class ListView extends HTMLElement {
     if (thread.count < 2) {
       return;
     }
-    const key = thread.uids[0];
+    const key = keyOf(thread.dir, thread.uids[0]);
     if (this.#expanded.has(key)) {
       this.#expanded.delete(key);
     }
@@ -1600,7 +1696,7 @@ class ListView extends HTMLElement {
     row.classList.toggle('expanded', this.#expanded.has(key));
     row.setAttribute('aria-expanded', String(this.#expanded.has(key)));
     this.#render();
-    const again = this.#grid.querySelector('.row.thread[data-key="' + key + '"]');
+    const again = this.#findThreadRow(thread.dir ?? null, thread.uids[0]);
     again?.focus({preventScroll: true});
   }
 
@@ -1625,8 +1721,9 @@ class ListView extends HTMLElement {
     if (terms.length) {
       for (const thread of this.#rows) {
         if (this.#threadMatches(thread, terms)) {
+          const dir = thread.dir ?? null;
           for (const uid of thread.uids) {
-            this.#selected.add(uid);
+            this.#selected.add(keyOf(dir, uid));
           }
         }
       }
@@ -1654,8 +1751,9 @@ class ListView extends HTMLElement {
       return;
     }
     for (const thread of this.#rows) {
+      const dir = thread.dir ?? null;
       for (const item of thread.messages) {
-        this.#selected.add(item.uid);
+        this.#selected.add(keyOf(dir, item.uid));
       }
     }
     this.#lastChecked = null;
@@ -1672,14 +1770,16 @@ class ListView extends HTMLElement {
       return;
     }
     const visible = this.#rows;
-    const anyChecked = visible.some(thread => thread.messages.some(item => this.#selected.has(item.uid)));
+    const anyChecked = visible.some(thread =>
+      thread.messages.some(item => this.#selected.has(keyOf(thread.dir, item.uid))));
     if (anyChecked) {
       this.#selected = new Set();
     }
     else {
       for (const thread of visible) {
+        const dir = thread.dir ?? null;
         for (const item of thread.messages) {
-          this.#selected.add(item.uid);
+          this.#selected.add(keyOf(dir, item.uid));
         }
       }
     }
@@ -1689,15 +1789,18 @@ class ListView extends HTMLElement {
     this.#updateActions();
   }
 
-  // Selected set of every visible message uid; drives the toolbar checkbox.
-  #visibleUids() {
-    const uids = [];
+  // Selected count over the visible rows; drives the toolbar checkbox.
+  #visibleCheckedCount() {
+    let n = 0;
     for (const thread of this.#rows) {
+      const dir = thread.dir ?? null;
       for (const item of thread.messages) {
-        uids.push(item.uid);
+        if (this.#selected.has(keyOf(dir, item.uid))) {
+          n++;
+        }
       }
     }
-    return uids;
+    return n;
   }
 
   #updateActions() {
@@ -1712,10 +1815,10 @@ class ListView extends HTMLElement {
     }
     this.#selectAll.hidden = !ready;
     if (ready) {
-      const visible = this.#visibleUids();
-      const checkedCount = visible.reduce((n, uid) => n + (this.#selected.has(uid) ? 1 : 0), 0);
-      this.#selectAll.checked = visible.length > 0 && checkedCount === visible.length;
-      this.#selectAll.indeterminate = checkedCount > 0 && checkedCount < visible.length;
+      const total = this.#rows.reduce((n, thread) => n + thread.messages.length, 0);
+      const checkedCount = this.#visibleCheckedCount();
+      this.#selectAll.checked = total > 0 && checkedCount === total;
+      this.#selectAll.indeterminate = checkedCount > 0 && checkedCount < total;
     }
     else {
       this.#selectAll.checked = false;
@@ -1752,7 +1855,7 @@ class ListView extends HTMLElement {
     const nodes = [];
     for (const thread of this.#rows) {
       nodes.push(this.#threadRow(thread));
-      if (this.#expanded.has(thread.uids[0])) {
+      if (this.#expanded.has(keyOf(thread.dir, thread.uids[0]))) {
         const messages = this.#unreadOnly
           ? thread.messages.filter(item => !hasFlag(item.flags, '\\Seen'))
           : thread.messages;
@@ -1770,12 +1873,13 @@ class ListView extends HTMLElement {
   // still part of the new rendering.
   #rerenderKeepingFocus() {
     const active = this.shadowRoot.activeElement?.closest?.('.row');
+    const dir = active?.dataset.dir || null;
     const key = active?.dataset.key;
     const uid = active?.dataset.uid;
     this.#render();
     const again = key != null
-      ? this.#grid.querySelector('.row.thread[data-key="' + key + '"]')
-      : (uid != null ? this.#grid.querySelector('.row.sub[data-uid="' + uid + '"]') : null);
+      ? this.#findThreadRow(dir, key)
+      : (uid != null ? this.#findSubRow(dir, uid) : null);
     again?.focus({preventScroll: true});
   }
 
@@ -1783,19 +1887,21 @@ class ListView extends HTMLElement {
   // the DOM between the anchor row (#lastChecked from the last plain click)
   // and the clicked row, applying the clicked row's resulting checked state
   // to every row in between (inclusive). Thread rows participate with their
-  // whole conversation.
-  #applyRange(uids, checked) {
+  // whole conversation. Rows are matched by (folder, uid) — the anchor and
+  // the clicked row may sit in different folders (all-folder search).
+  #applyRange(anchorDir, uids, checked) {
     const anchor = this.#lastChecked;
-    if (!anchor || !anchor.length) {
+    if (!anchor || !anchor.uids?.length) {
       return;
     }
     const rows = [...this.#grid.querySelectorAll('.row')];
     const rowUids = row => row.classList.contains('thread')
       ? String(row.dataset.uids || '').split(',').filter(Boolean).map(Number)
       : (row.dataset.uid != null ? [Number(row.dataset.uid)] : []);
-    const has = (row, uid) => rowUids(row).includes(Number(uid));
-    const a = rows.find(row => has(row, anchor[0]));
-    const t = rows.find(row => has(row, uids[0]));
+    const has = (row, dir, uid) =>
+      (row.dataset.dir || null) === (dir ?? null) && rowUids(row).includes(Number(uid));
+    const a = rows.find(row => has(row, anchor.dir, anchor.uids[0]));
+    const t = rows.find(row => has(row, anchorDir, uids[0]));
     if (!a || !t) {
       return;
     }
@@ -1805,15 +1911,16 @@ class ListView extends HTMLElement {
       [lo, hi] = [hi, lo];
     }
     for (const row of rows.slice(lo, hi + 1)) {
+      const rowDir = row.dataset.dir || null;
       const span = rowUids(row);
       if (checked) {
         for (const uid of span) {
-          this.#selected.add(uid);
+          this.#selected.add(keyOf(rowDir, uid));
         }
       }
       else {
         for (const uid of span) {
-          this.#selected.delete(uid);
+          this.#selected.delete(keyOf(rowDir, uid));
         }
       }
     }
@@ -1823,12 +1930,14 @@ class ListView extends HTMLElement {
   // re-renders so thread/sub checkboxes stay consistent, and moves the
   // anchor to the clicked row. Returns false when there is nothing to range
   // against (no anchor, or shift-clicking the anchor itself).
-  #shiftToggle(uids, checked) {
+  #shiftToggle(dir, uids, checked) {
     const anchor = this.#lastChecked;
-    if (!anchor || !anchor.length || anchor.length === uids.length && anchor.every((uid, i) => Number(uid) === Number(uids[i]))) {
+    if (!anchor || !anchor.uids?.length ||
+        anchor.uids.length === uids.length &&
+        anchor.uids.every((uid, i) => Number(uid) === Number(uids[i]))) {
       return false;
     }
-    this.#applyRange(uids, checked);
+    this.#applyRange(dir, uids, checked);
     this.#rerenderKeepingFocus();
     this.status('');
     this.#updateActions();
@@ -1836,33 +1945,34 @@ class ListView extends HTMLElement {
   }
 
   #toggleUids(uids, input, row, shift = false) {
-    const checked = !uids.every(uid => this.#selected.has(uid));
-    if (shift && this.#shiftToggle(uids, checked)) {
+    const dir = row.dataset.dir || null;
+    const checked = !uids.every(uid => this.#selected.has(keyOf(dir, uid)));
+    if (shift && this.#shiftToggle(dir, uids, checked)) {
       return;
     }
-    this.#lastChecked = [...uids];
+    this.#lastChecked = {dir, uids: [...uids]};
     if (checked) {
       for (const uid of uids) {
-        this.#selected.add(uid);
+        this.#selected.add(keyOf(dir, uid));
       }
     }
     else {
       for (const uid of uids) {
-        this.#selected.delete(uid);
+        this.#selected.delete(keyOf(dir, uid));
       }
     }
     input.checked = checked;
     row.classList.toggle('checked', checked);
     row.setAttribute('aria-selected', String(checked));
-    this.#syncRowUids(uids, checked);
+    this.#syncRowUids(dir, uids, checked);
     this.status('');
     this.#updateActions();
   }
 
-  #syncRowUids(uids, checked) {
+  #syncRowUids(dir, uids, checked) {
     // check the sub-rows belonging to a thread toggle
     for (const uid of uids) {
-      const row = this.#grid.querySelector('.row.sub[data-uid="' + uid + '"]');
+      const row = this.#findSubRow(dir, uid);
       if (row) {
         row.classList.toggle('checked', checked);
         row.setAttribute('aria-selected', String(checked));
@@ -1872,7 +1982,9 @@ class ListView extends HTMLElement {
   }
 
   #threadChecked(thread) {
-    return thread.messages.every(item => this.#selected.has(item.uid)) && thread.messages.length > 0;
+    const dir = thread.dir ?? null;
+    return thread.messages.length > 0 &&
+      thread.messages.every(item => this.#selected.has(keyOf(dir, item.uid)));
   }
 
    #chevSvg() {
@@ -1880,13 +1992,14 @@ class ListView extends HTMLElement {
   }
 
   #threadRow(thread) {
-    const expanded = this.#expanded.has(thread.uids[0]);
+    const expanded = this.#expanded.has(keyOf(thread.dir, thread.uids[0]));
     const unread = thread.unread > 0;
     const checked = this.#threadChecked(thread);
     const row = document.createElement('div');
     row.className = 'row thread' + (unread ? ' unread' : '') + (checked ? ' checked' : '') + (expanded ? ' expanded' : '');
     row.dataset.key = thread.uids[0];
     row.dataset.uids = thread.uids.join(',');
+    row.dataset.dir = thread.dir ?? '';
     row.tabIndex = 0;
     row.setAttribute('role', 'button');
     row.setAttribute('aria-selected', String(checked));
@@ -1917,7 +2030,7 @@ class ListView extends HTMLElement {
     star.addEventListener('star', e => {
       e.stopPropagation();
       this.dispatchEvent(new CustomEvent('star', {
-        detail: {uids: [...uids], color: e.detail.color},
+        detail: {dir: thread.dir ?? null, uids: [...uids], color: e.detail.color},
         bubbles: true,
         composed: true
       }));
@@ -1970,12 +2083,12 @@ class ListView extends HTMLElement {
         return;
       }
       e.preventDefault();
-      this.#open(uids);
+      this.#open(thread, uids);
     });
     row.addEventListener('keydown', e => {
       if (e.key === 'Enter') {
         e.preventDefault();
-        this.#open(uids);
+        this.#open(thread, uids);
       }
       else if (e.key === ' ') {
         e.preventDefault();
@@ -2004,13 +2117,14 @@ class ListView extends HTMLElement {
 
   #msgRow(thread, item) {
     const unread = !hasFlag(item.flags, '\\Seen');
-    const checked = this.#selected.has(item.uid);
-    const failed = this.#failures.has(Number(item.uid));
+    const checked = this.#selected.has(keyOf(thread.dir, item.uid));
+    const failed = this.#failures.has(keyOf(thread.dir, item.uid));
     const row = document.createElement('div');
     row.className = 'row sub' + (unread ? ' unread' : '') + (checked ? ' checked' : '') + (failed ? ' failed' : '');
     row.dataset.uid = item.uid;
+    row.dataset.dir = thread.dir ?? '';
     if (failed) {
-      this.#applyFailure(row, item.uid, true);
+      this.#applyFailure(row, thread.dir, item.uid, true);
     }
     row.tabIndex = 0;
     row.setAttribute('aria-selected', String(checked));
@@ -2027,7 +2141,7 @@ class ListView extends HTMLElement {
       e.stopPropagation();
       this.#lastShift = e.shiftKey;
     });
-    input.addEventListener('change', () => this.#toggleMsg(item, input, row, this.#lastShift));
+    input.addEventListener('change', () => this.#toggleMsg(thread, item, input, row, this.#lastShift));
 
     const star = document.createElement('star-toggle');
     star.className = 'star';
@@ -2035,7 +2149,7 @@ class ListView extends HTMLElement {
     star.addEventListener('star', e => {
       e.stopPropagation();
       this.dispatchEvent(new CustomEvent('star', {
-        detail: {uids: [item.uid], color: e.detail.color},
+        detail: {dir: thread.dir ?? null, uids: [item.uid], color: e.detail.color},
         bubbles: true,
         composed: true
       }));
@@ -2062,19 +2176,19 @@ class ListView extends HTMLElement {
     row.append(check, star, tcountSlot, indent, sender, title, date);
     row.addEventListener('click', e => {
       this.#lastShift = e.shiftKey;
-      this.#toggleMsg(item, input, row, this.#lastShift);
+      this.#toggleMsg(thread, item, input, row, this.#lastShift);
     });
     row.addEventListener('dblclick', e => {
       if (e.target.closest('.check, .star')) {
         return;
       }
       e.preventDefault();
-      this.#open([item.uid]);
+      this.#open(thread, [item.uid]);
     });
     row.addEventListener('keydown', e => {
       if (e.key === 'Enter') {
         e.preventDefault();
-        this.#open([item.uid]);
+        this.#open(thread, [item.uid]);
       }
       else if (e.key === ' ') {
         e.preventDefault();
@@ -2093,33 +2207,32 @@ class ListView extends HTMLElement {
     return row;
   }
 
-  #toggleMsg(item, input, row, shift = false) {
-    const checked = !this.#selected.has(item.uid);
-    if (shift && this.#shiftToggle([item.uid], checked)) {
+  #toggleMsg(thread, item, input, row, shift = false) {
+    const dir = thread.dir ?? null;
+    const key = keyOf(dir, item.uid);
+    const checked = !this.#selected.has(key);
+    if (shift && this.#shiftToggle(dir, [item.uid], checked)) {
       return;
     }
-    this.#lastChecked = [item.uid];
+    this.#lastChecked = {dir, uids: [item.uid]};
     if (checked) {
-      this.#selected.add(item.uid);
+      this.#selected.add(key);
     }
     else {
-      this.#selected.delete(item.uid);
+      this.#selected.delete(key);
     }
     input.checked = checked;
     row.classList.toggle('checked', checked);
     row.setAttribute('aria-selected', String(checked));
     // keep the parent thread's checkbox/checked state in sync
-    const thread = this.#rows.find(t => t.uids.includes(item.uid));
-    if (thread) {
-      const trow = this.#grid.querySelector('.row.thread[data-key="' + thread.uids[0] + '"]');
-      if (trow) {
-        const all = this.#threadChecked(thread);
-        trow.classList.toggle('checked', all);
-        trow.setAttribute('aria-selected', String(all));
-        const tinput = trow.querySelector('input');
-        if (tinput) {
-          tinput.checked = all;
-        }
+    const trow = this.#findThreadRow(dir, thread.uids[0]);
+    if (trow) {
+      const all = this.#threadChecked(thread);
+      trow.classList.toggle('checked', all);
+      trow.setAttribute('aria-selected', String(all));
+      const tinput = trow.querySelector('input');
+      if (tinput) {
+        tinput.checked = all;
       }
     }
     this.status('');

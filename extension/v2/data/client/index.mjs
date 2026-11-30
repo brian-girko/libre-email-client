@@ -337,7 +337,10 @@ function currentDirName() {
 //   mails-view(delta)   → filters.reconcileOpenFolder (guarded in-place sync)
 //   mail-view(uid N)    → preview.refresh     (open message's file changed)
 //                         — filename-flag toolbar touch-up only, or closes
-//                         the card when the message is gone; no re-parse
+//                         the card when the message is gone; no re-parse.
+//                         The card is matched by (dir, uid): the op only
+//                         fires for the open dir, passed explicitly so the
+//                         flag read never touches the api's open slot.
 //   accounts-view       → accounts.refreshAccounts (an account dir appeared
 //                         under / was removed from the granted root — the
 //                         picker re-enumerates even when nothing is open)
@@ -356,7 +359,7 @@ initFsEvents({
     dirView: refreshDirs,
     dirCounts: refreshCounts,
     mailsDelta: reconcileOpenFolder,
-    mailView: uid => refreshPreview(currentAccountId(), uid),
+    mailView: uid => refreshPreview(currentAccountId(), currentDirName(), uid),
     accountsView: refreshAccounts
   }
 });

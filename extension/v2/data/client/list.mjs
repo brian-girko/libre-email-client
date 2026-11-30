@@ -149,7 +149,7 @@ function queueNativeSave(id, sourceFolder, dir, uids, finalize) {
           savedUids.push(files[i].uid);
         }
         else {
-          el.markRowError([files[i].uid], result?.error || 'write failed');
+          el.markRowError(sourceFolder, [files[i].uid], result?.error || 'write failed');
         }
       });
       if (savedUids.length && finalize) {
@@ -230,13 +230,15 @@ async function runTrashAction(id, name, uids, token, trashDir) {
 // reconciled by the folder re-render that follows the op's fs-event (the
 // router's debounced mails-view delta). No counter prediction: the tree
 // badges + title update when the reconcile runs. Quiet jobs render no bar
-// line (auto mark-read on open).
-function queueFlag(id, uids, addFlags, removeFlags, label, doneLabel = label, quiet = false) {
-  if (!id || !Array.isArray(uids) || !uids.length) {
+// line (auto mark-read on open). `folder` is the messages' OWN folder —
+// search results (and every row) carry it, so the op never falls back to
+// the mutable "currently open folder" slot.
+function queueFlag(id, folder, uids, addFlags, removeFlags, label, doneLabel = label, quiet = false) {
+  if (!id || !folder || !Array.isArray(uids) || !uids.length) {
     return;
   }
   const list = uids.map(Number);
-  el.applyFlags(list, addFlags, removeFlags);
+  el.applyFlags(folder, list, addFlags, removeFlags);
   enqueue({
     accountId: id,
     kind: 'flags',
@@ -244,9 +246,9 @@ function queueFlag(id, uids, addFlags, removeFlags, label, doneLabel = label, qu
     doneLabel,
     quiet,
     uids: list,
-    run: api => api.setFlags(list, addFlags, removeFlags),
+    run: api => api.setFlags(list, addFlags, removeFlags, folder),
     // only the instant style revert on failure/cancel; no counter ops
-    rollback: () => el.applyFlags(list, removeFlags, addFlags)
+    rollback: () => el.applyFlags(folder, list, removeFlags, addFlags)
   });
 }
 
@@ -487,8 +489,9 @@ async function load(id, name, {refresh = false} = {}) {
       // the first read of a big folder parses every header slice — the view
       // shows a progress dialog once the parse count is worth waiting for.
       // A superseded read (a newer load raced it) neither paints progress
-      // nor closes the winner's dialog.
-      threads = await api.listThreads({refresh, onProgress: p => {
+      // nor closes the winner's dialog. The folder rides along explicitly —
+      // the read binds to `name`, never to the api's mutable open slot.
+      threads = await api.listThreads({folder: name, refresh, onProgress: p => {
         if (token === loadToken) {
           el.progress(p);
         }
@@ -536,7 +539,7 @@ async function sync(id, name) {
     if (token !== loadToken) {
       return;
     }
-    const {threads, changed, commit} = await api.listThreadsDelta();
+    const {threads, changed, commit} = await api.listThreadsDelta({folder: name});
     if (token !== loadToken || !changed) {
       // A superseded token must NOT commit: the newer sync/load re-diffs the
       // same disk truth (the cache was left untouched) and renders it —
@@ -649,9 +652,12 @@ function stale(token) {
   return token !== loadToken;
 }
 
-async function runAction(action, uids) {
+async function runAction(action, dir, uids) {
   const id = accountId;
-  const name = dirName;
+  // the messages' own folder (every row carries it) — a search result from
+  // another folder acts there, never in the folder the view happens to
+  // show; the open folder is only the fallback
+  const name = dir || dirName;
   if (!id || !name || !Array.isArray(uids) || uids.length === 0) {
     return;
   }
@@ -662,7 +668,7 @@ async function runAction(action, uids) {
       const count = uids.length;
       const what = read ? 'read' : 'unread';
       queueFlag(
-        id, uids,
+        id, name, uids,
         read ? ['\\Seen'] : [],
         read ? [] : ['\\Seen'],
         `Marking ${messageCountLabel(count)} as ${what}`,
@@ -686,15 +692,16 @@ async function runAction(action, uids) {
 // Star clicks cycle through the Gmail palette and back to none (the views
 // hand us the color; starFlagOps turns it into flag add/remove lists —
 // \Flagged always rides along, at most one $star-* keyword at a time).
-function runStar(uids, color) {
+// `dir` is the rows' own folder (list-view sends it with every star event).
+function runStar(dir, uids, color) {
   const count = Array.isArray(uids) ? uids.length : 0;
-  if (!count || !(Number.isInteger(color) && color >= 0 && color < STAR_COLORS.length)) {
+  if (!dir || !count || !(Number.isInteger(color) && color >= 0 && color < STAR_COLORS.length)) {
     return;
   }
   const {add, remove} = starFlagOps(color);
   const name = STAR_COLORS[color].name;
   queueFlag(
-    accountId, uids, add, remove,
+    accountId, dir, uids, add, remove,
     color
       ? `Flagging ${messageCountLabel(count)} (${name})`
       : `Unflagging ${messageCountLabel(count)}`,
@@ -706,23 +713,29 @@ function runStar(uids, color) {
 
 // Auto mark-read when a conversation is previewed or opened. Optimistic and
 // queued like the toolbar actions, but quiet: no bar line for the constant
-// stream of reads that opening mail produces.
-function markRead(uids) {
+// stream of reads that opening mail produces. `targets` is the preview
+// payload — one {dir, uids} group per folder the rows came from (all-folder
+// search spans folders); each group acts in its own folder.
+function markRead(targets) {
   const id = accountId;
-  const name = dirName;
-  if (!id || !name || !Array.isArray(uids) || !uids.length) {
+  if (!id || !Array.isArray(targets)) {
     return;
   }
-  const unread = uids.map(Number).filter(uid => !el.isRead(uid));
-  if (!unread.length) {
-    return;
+  for (const {dir, uids} of targets) {
+    if (!dir || !Array.isArray(uids) || !uids.length) {
+      continue;
+    }
+    const unread = uids.map(Number).filter(uid => !el.isRead(dir, uid));
+    if (!unread.length) {
+      continue;
+    }
+    queueFlag(
+      id, dir, unread, ['\\Seen'], [],
+      `Marking ${messageCountLabel(unread.length)} as read`,
+      `Marked ${messageCountLabel(unread.length)} as read`,
+      true,
+    );
   }
-  queueFlag(
-    id, unread, ['\\Seen'], [],
-    `Marking ${messageCountLabel(unread.length)} as read`,
-    `Marked ${messageCountLabel(unread.length)} as read`,
-    true,
-  );
 }
 
 function init(element) {
@@ -764,25 +777,27 @@ function init(element) {
     if (!detail) {
       return;
     }
-    // view rows send {uids, color}; the preview card forwards {uid, color}
-    runStar(detail.uids ?? (detail.uid != null ? [detail.uid] : null), detail.color);
+    // view rows send {dir, uids, color}; the preview card forwards
+    // {dir, uids, color} for its one message
+    runStar(detail.dir, detail.uids ?? (detail.uid != null ? [detail.uid] : null), detail.color);
   });
-  el.addEventListener('spam', e => runAction('spam', e.detail?.uids));
-  el.addEventListener('move', e => runAction('move', e.detail?.uids));
-  el.addEventListener('mark-read', e => runAction('mark-read', e.detail?.uids));
-  el.addEventListener('mark-unread', e => runAction('mark-unread', e.detail?.uids));
-  el.addEventListener('trash', e => runAction('trash', e.detail?.uids));
-  el.addEventListener('archive', e => runAction('archive', e.detail?.uids));
+  el.addEventListener('spam', e => runAction('spam', e.detail?.dir, e.detail?.uids));
+  el.addEventListener('move', e => runAction('move', e.detail?.dir, e.detail?.uids));
+  el.addEventListener('mark-read', e => runAction('mark-read', e.detail?.dir, e.detail?.uids));
+  el.addEventListener('mark-unread', e => runAction('mark-unread', e.detail?.dir, e.detail?.uids));
+  el.addEventListener('trash', e => runAction('trash', e.detail?.dir, e.detail?.uids));
+  el.addEventListener('archive', e => runAction('archive', e.detail?.dir, e.detail?.uids));
   el.addEventListener('preview', e => {
     const detail = e.detail;
-    if (!accountId || !detail) {
+    // one {dir, uids} group per folder the previewed rows came from
+    if (!accountId || !detail || !Array.isArray(detail.targets)) {
       return;
     }
-    markRead(detail.uids);
+    markRead(detail.targets);
     el.dispatchEvent(new CustomEvent('email-preview', {
       detail: {
         accountId,
-        uids: detail.uids
+        targets: detail.targets
       },
       bubbles: true,
       composed: true
