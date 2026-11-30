@@ -45,6 +45,7 @@ import {prepare, joinPath} from '/core/fs.mjs';
 import {
   MaildirStore,
   dirNameFor,
+  md5hex,
   normalizeFolderPath,
   writeMessage as writeFile,
 } from '../sync/maildir.mjs';
@@ -276,6 +277,14 @@ export function apiForStore(store, accountId) {
   // newer load() re-renders it in full.
   let dirCache = null;
 
+  const folderOrSelected = value => {
+    const folder = normalizeFolderPath(value ?? selected, store.delimiter);
+    if (!folder) {
+      throw new Error('openDir() first');
+    }
+    return folder;
+  };
+
   const api = {
     // the old MailApi remnants (compatibility for stragglers)
     async connect() {},
@@ -490,9 +499,8 @@ export function apiForStore(store, accountId) {
       };
     },
 
-    async readFile(uid) {
-      if (!selected) throw new Error('openDir() first');
-      return await readMessage(store, accountId, selected, uid);
+    async readFile(uid, folder = selected) {
+      return await readMessage(store, accountId, folderOrSelected(folder), uid);
     },
 
     /**
@@ -582,13 +590,14 @@ export function apiForStore(store, accountId) {
       return 0;
     },
 
-    async moveTo(uids, mailbox) {
-      if (!selected) throw new Error('openDir() first');
-      if (!mailbox || mailbox === selected) {
+    async moveTo(uids, mailbox, folder = selected) {
+      const source = folderOrSelected(folder);
+      const target = normalizeFolderPath(mailbox, store.delimiter);
+      if (!target || target === source) {
         throw new Error('move: a distinct target folder is required');
       }
       const wanted = new Set((uids ?? []).map(Number));
-      const {rows} = await folderRows(store, accountId, selected);
+      const {rows} = await folderRows(store, accountId, source);
       const candidates = rows.filter(r => wanted.has(r.uid));
       if (!candidates.length) {
         throw new Error('move: messages are no longer in the local folder');
@@ -597,13 +606,13 @@ export function apiForStore(store, accountId) {
         // keepFmd5: the renamed file keeps the source folder's FMD5 — the
         // offlineimap "pending move" marker the sync engine reads back as
         // one server MOVE (never a delete + append)
-        await store.moveMessage(selected, row.entry, mailbox, row.uid, {keepFmd5: true});
+        await store.moveMessage(source, row.entry, target, row.uid, {keepFmd5: true});
       }
       reportEdit({
         accountId,
         uids: candidates.map(r => r.uid),
-        srcDir: selected,
-        destDir: mailbox
+        srcDir: source,
+        destDir: target
       });
       return candidates.length;
     },
@@ -629,41 +638,55 @@ export function apiForStore(store, accountId) {
       return candidates.length;
     },
 
-    async purgeMessages(uids) {
-      if (!selected) throw new Error('openDir() first');
+    async purgeMessages(uids, folder = selected, {approveServerDelete = false} = {}) {
+      const source = folderOrSelected(folder);
       const wanted = new Set((uids ?? []).map(Number));
-      const {rows} = await folderRows(store, accountId, selected);
+      const {rows} = await folderRows(store, accountId, source);
       const candidates = rows.filter(r => wanted.has(r.uid));
       if (!candidates.length) {
         throw new Error('purge: messages are no longer in the local folder');
       }
       let purged = 0;
-      // Tombstones BEFORE the files go: each purge records {folder, uid,
-      // msgid} so the sync engine knows the deletion was local and can
-      // never re-add the message — the "deleted mail returns as new" race
-      // (a purge landing while a sync is applying — the native "save to
-      // disk" override purges originals exactly then — or the snapshot
-      // losing the record before the next run classifies the deletion).
-      // msgid is the identity the snapshot itself carries, so a resync
-      // (uidvalidity change) keeps matching the tombstone too.
+      // Tombstones BEFORE the files go. The journal write is the durability
+      // boundary: if it fails, no local file is removed. A content-read
+      // failure falls back to the last snapshot identity; a tombstone with
+      // msgid:null still protects the ordinary folder/uid case.
+      const snapshot = await store.loadState().catch(() => null);
+      const hasMarkers = candidates.some(row => row.entry.fmd5 &&
+        row.entry.fmd5 !== md5hex(source));
+      const localFolders = hasMarkers ? await store.listFolders().catch(() => []) : [];
       const tombstones = [];
       for (const row of candidates) {
-        try {
-          tombstones.push({
-            folder: selected,
-            uid: row.uid,
-            msgid: await msgidOf(await store.readFile(row.entry)),
-            at: new Date().toISOString()
-          });
+        let owner = source;
+        if (row.entry.fmd5 && row.entry.fmd5 !== md5hex(source)) {
+          owner = localFolders.find(folder => md5hex(folder) === row.entry.fmd5) ?? null;
         }
-        catch {}
-      }
-      if (tombstones.length) {
+        const ownerState = owner ? snapshot?.folders?.[owner] ?? null : null;
+        let msgid = null;
         try {
-          await store.addTombstones(tombstones);
+          msgid = await msgidOf(await store.readFile(row.entry));
         }
-        catch {}
+        catch {
+          msgid = ownerState?.messages?.[row.uid]?.msgid ?? null;
+        }
+        let uidvalidity = owner ? ownerState?.uidvalidity ?? null : null;
+        if (owner && uidvalidity == null) {
+          uidvalidity = await store.readUidValidity(owner).catch(() => null);
+        }
+        tombstones.push({
+          // A moved marker carries its SOURCE folder's uid. Journal it there
+          // so deleting the marker can never purge an unrelated server row
+          // with the same uid in the folder the marker happens to sit in.
+          folder: owner ?? source,
+          uid: row.uid,
+          msgid,
+          at: new Date().toISOString(),
+          ...(uidvalidity != null ? {uidvalidity} : {}),
+          ...(approveServerDelete ? {approved: true} : {}),
+          ...(owner ? {} : {foreign: true})
+        });
       }
+      await store.addTombstones(tombstones);
       for (const row of candidates) {
         // hard removal of the message file; a missing file is not an error
         if (await store.removeMessage(row.entry)) {
@@ -673,7 +696,7 @@ export function apiForStore(store, accountId) {
       reportEdit({
         accountId,
         uids: candidates.map(r => r.uid),
-        srcDir: selected
+        srcDir: source
       });
       return purged;
     },

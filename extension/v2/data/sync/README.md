@@ -23,10 +23,10 @@ data/sync/
   snapshot.mjs   ← .sync-state.json (uid → {msgid, flags, size} last-good view)
   tombstones.mjs ← .tombstones.json: locally deleted mail the sync must
                    never re-add (written at deletion time, pruned at commit)
-  watcher.mjs    ← the fs-event → tombstone parser feeding the running
-                   engines when a message file is deleted while a session
-                   runs (the gateway spells removals 'delete'; the parsing
-                   is pure and unit-tested — watcher.test.mjs)
+  watcher.mjs    ← the fs-event → tombstone parser for message-file
+                   deletions during a session (the offscreen persists and
+                   feeds them to the running engines; the gateway spells
+                   removals 'delete')
   pending-pulls.mjs ← .pending-pulls.json: this engine's own uncommitted
                    downloads — the memory that keeps an interrupted run's
                    files from being re-uploaded when another client deletes
@@ -761,58 +761,45 @@ identical — pull-time routing writes that same marker file directly).
 
 **Tombstones (`.tombstones.json`):** local deletion is otherwise inferred
 purely as "in the snapshot K, missing locally", so whenever the snapshot
-loses or never had the record the deleted mail returns to the folder like
-fresh mail — a purge landing while a sync is already applying (the native
-"save to disk" override purges originals exactly then), a conflict re-pull
-("deleted locally, edited on server"), or a uidvalidity resync. Every
-client purge therefore records `{folder, uid, msgid}` in the account's
-tombstone file BEFORE the message file is removed
-(`MaildirStore.addTombstones` — the msgid is the same identity the snapshot
-carries, so a resync keeps matching it), and the offscreen's fs-event
-watcher feeds any message-file removal that lands under the active
-account's dir straight into the running engines (`noteTombstones`). The
-watcher's parsing lives in `watcher.mjs` (pure, unit-tested) and keys on
-the gateway's REAL operation name — removals are `'delete'` (the fs
-gateway's vocabulary is `'create' | 'change' | 'delete' | 'move'`); an
-earlier filter asked for `'remove'` and never matched a single event, so
-the instant feed was dead code and mid-run deletions were seen only at
-chunk boundaries, when the durable tombstone existed at all.
+loses or never had the record the deleted mail can return like fresh mail.
+Every client purge records `{folder, uid, msgid, uidvalidity, approved}`
+(and `foreign` for an unresolved move marker) BEFORE removing the message
+file. The journal write is the durability
+boundary: a failed content read falls back to the snapshot identity, and a
+failed journal write aborts the purge with every local file left in place.
+A foreign-FMD5 move marker is journaled under its SOURCE folder's UID
+space, never under the holding folder, so deleting it cannot purge an
+unrelated server row with the same numeric UID.
+
+Tombstone updates are serialized per account (Web Locks, with an
+in-process fallback) and written through a temporary file plus rename. A
+missing file is an empty journal; an unreadable or malformed journal fails
+the sync closed. The offscreen fs-event watcher also persists removals
+that bypass `purgeMessages()` and feeds them to the running engine
+immediately. Its parser keys on the gateway's real operation name —
+removals are `'delete'`, not `'remove'`.
 
 The engine consults the list at three levels: the classifier turns a
-tombstoned uid into a `deleteServer` op instead of a pull (both the
-"no snapshot record" and the "deleted locally, edited on server"
-branches — the `confirmPurge` gate still asks), the pull writers re-check
-before every write (the file is re-read per pull chunk — at the chunk
-boundary AND again after the chunk's fetches, immediately before its
-writes — so a mid-run purge is caught even without the watcher; resync
-pulls match by msgid only, since a resync invalidates uids), and the
-post-apply pass reloads the file per folder before it pairs kept copies
-and re-fetches arrivals, checked the same way. A skip never skips the
-snapshot: the server still serves the message, so its row is committed
-WITH the identity the fetched raw parsed — the next run then classifies
-"in K, gone locally, still on the server" and plans the gated
-`deleteServer` instead of re-planning the pull forever. The same reload
-feeds the kept-copy pairing's veto: a moved copy deleted locally mid-run
-leaves a tombstone keyed by the folder it sat in under its OLD uid —
-when the pairing falls back (unreadable/missing/ambiguous copy), exactly
-one unclaimed fresh uid is pinned as "not re-fetchable" and the arrival
-branch skips the download, so the replayed move cannot resurrect the
-deleted mail under its fresh uid. The prune at commit time removes ONLY
-the entries the run resolved — a message no longer on the server, or a
-uid the snapshot has since handed to a different identity. Everything
-still on the server under the same identity (a declined purge gate, a
-mid-run skip, a folder a scoped run never surveyed) stays, so the next
-run is protected too and the deleted mail can never quietly return. A
-failed run never commits, and therefore never prunes.
+tombstoned UID into `deleteServer` instead of a pull; the pull writers
+re-check before and after every write (a landing that loses a purge race
+is removed again); and the post-apply pass reloads before pairing moved
+copies or fetching arrivals. Resync pulls match by msgid only because a UIDVALIDITY change
+invalidates numeric UIDs. A skipped pull still commits the server row's
+identity, so the next run plans the deletion instead of pulling forever.
+Client-approved purges bypass the generic purge gate; ambiguous external
+removals still require confirmation.
 
-Two things the mid-run story deliberately cannot cover: a deletion made
-OUTSIDE the fs gateway (an OS file manager dragging a file out of a
-picked external directory) emits no fs-event at all — the FS Access API
-does not report external changes — and lands at the next plan's local
-re-listing as the ordinary missing-file diff (the gated `deleteServer`);
-and a tombstone whose msgid could not be parsed can only match by
-folder+uid, so a message that changed uids under it (a server MOVE)
-relies on the pairing veto above, not on identity.
+Cleanup follows message identity across the whole post-sync survey. A
+tombstone survives while the same msgid remains under any folder/UID,
+while a scoped or partially ignored survey cannot prove it vanished, and
+after any failed run. Only a confirmed server removal, a proven stale
+UIDVALIDITY, or a complete survey showing the identity gone spends it.
+
+A deletion made entirely outside the fs gateway (for example an OS file
+manager removing a file from a picked external directory) emits no event
+and writes no tombstone. It can only be inferred from the last snapshot;
+without that record, the engine cannot distinguish it from new server
+mail.
 
 **A replayed MOVE keeps the bytes.** A server MOVE assigns a fresh UID, so
 the pending-move file can't simply be re-used — but the bytes are already

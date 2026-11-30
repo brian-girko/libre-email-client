@@ -19,7 +19,7 @@ register('data:text/javascript,' + encodeURIComponent(`
 `), import.meta.url);
 const {MaildirStore} = await import('./maildir.mjs');
 
-// ---- a tiny in-memory fs facade (only readText/write are needed) -----------
+// ---- a tiny in-memory fs facade --------------------------------------------
 
 function memFs() {
   const files = new Map();
@@ -38,6 +38,18 @@ function memFs() {
     writer: {
       async write(path, text) {
         files.set(path, text);
+      },
+      async move(from, to) {
+        if (!files.has(from)) {
+          const error = new Error('not found');
+          error.name = 'NotFoundError';
+          throw error;
+        }
+        files.set(to, files.get(from));
+        files.delete(from);
+      },
+      async remove(path) {
+        files.delete(path);
       }
     }
   };
@@ -62,15 +74,21 @@ const path = `${ACC}/${FILE}`;
   // msgid/at may be missing → null, uid coerced from a numeric string
   assert.deepEqual(tombstoneEntry({folder: 'INBOX', uid: '9'}),
     {folder: 'INBOX', uid: 9, msgid: null, at: null});
+  assert.deepEqual(tombstoneEntry({folder: 'INBOX', uid: 9, uidvalidity: '42', approved: true}),
+    {folder: 'INBOX', uid: 9, msgid: null, at: null, uidvalidity: 42, approved: true});
+  assert.deepEqual(tombstoneEntry({folder: 'Trash', uid: 9, foreign: true}),
+    {folder: 'Trash', uid: 9, msgid: null, at: null, foreign: true});
 }
 
-// ---- load: missing and corrupt files read as empty -------------------------
+// ---- load: missing is empty; corrupt/unreadable fails closed ---------------
 
 {
   const fs = memFs();
   assert.deepEqual(await loadTombstones(fs, ACC), []);
   fs.files.set(path, '{not json');
-  assert.deepEqual(await loadTombstones(fs, ACC), []);
+  await assert.rejects(loadTombstones(fs, ACC), /invalid tombstone file/);
+  fs.files.set(path, JSON.stringify({version: 2, entries: []}));
+  await assert.rejects(loadTombstones(fs, ACC), /invalid tombstone file/);
   fs.files.set(path, JSON.stringify({version: 1, entries: [{folder: 'INBOX', uid: 1}, 'junk']}));
   assert.deepEqual(await loadTombstones(fs, ACC), [{folder: 'INBOX', uid: 1, msgid: null, at: null}]);
 }
@@ -126,6 +144,43 @@ const path = `${ACC}/${FILE}`;
   assert.equal(await store.clearTombstones(), 2);
   assert.deepEqual(await store.loadTombstones(), []);
   assert.deepEqual(JSON.parse(fs.files.get(path)), {version: 1, entries: []});
+}
+
+// ---- a reused folder/uid adopts the fresh identity/epoch --------------------
+
+{
+  const fs = memFs();
+  const store = new MaildirStore(fs, ACC);
+  await store.addTombstones([
+    {folder: 'INBOX', uid: 5, msgid: '<old@example.com>', uidvalidity: 1}
+  ]);
+  await store.addTombstones([
+    {folder: 'INBOX', uid: 5, msgid: '<new@example.com>', uidvalidity: 2, approved: true}
+  ]);
+  assert.deepEqual(await store.loadTombstones(), [{
+    folder: 'INBOX', uid: 5, msgid: '<new@example.com>', at: null,
+    uidvalidity: 2, approved: true
+  }]);
+}
+
+// ---- concurrent add + prune cannot lose the newly added entry --------------
+
+{
+  const fs = memFs();
+  const first = new MaildirStore(fs, ACC);
+  const second = new MaildirStore(fs, ACC);
+  await first.addTombstones([
+    {folder: 'INBOX', uid: 1, msgid: '<one@example.com>'}
+  ]);
+  await Promise.all([
+    first.addTombstones([
+      {folder: 'INBOX', uid: 2, msgid: '<two@example.com>'}
+    ]),
+    second.clearTombstones(entry => entry.folder === 'INBOX' && entry.uid === 1)
+  ]);
+  assert.deepEqual((await first.loadTombstones()).map(entry => entry.uid), [2]);
+  assert.equal([...fs.files.keys()].some(name => name.includes('.tmp-')), false,
+    'atomic tombstone writes leave no temporary file behind');
 }
 
 console.log('tombstones.test.mjs: all assertions passed');

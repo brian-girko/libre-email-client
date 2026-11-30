@@ -71,7 +71,7 @@ async function queueMove(id, name, uids, target, label, doneLabel, {force = fals
     label,
     doneLabel,
     uids: candidates,
-    run: api => api.moveTo(candidates, target)
+    run: api => api.moveTo(candidates, target, name)
   });
 }
 
@@ -98,7 +98,7 @@ async function actionOverride(action) {
 // the "remove originals" step of the native save override, inside the trash
 // folder and out (outside it the save is the only copy that matters).
 // `force` skips the uidBusy guard for those in-job follow-ups.
-function queuePurge(id, uids, label, warned = false, force = false) {
+function queuePurge(id, folder, uids, label, warned = false, force = false) {
   const picked = uids.map(Number);
   const candidates = force ? picked : picked.filter(uid => !uidBusy(id, uid));
   if (!candidates.length) {
@@ -107,7 +107,7 @@ function queuePurge(id, uids, label, warned = false, force = false) {
   if (!warned) {
     el.confirmPurge(candidates.length, label).then(ok => {
       if (ok) {
-        queuePurge(id, uids, label, true);
+        queuePurge(id, folder, uids, label, true);
       }
     });
     return;
@@ -118,7 +118,7 @@ function queuePurge(id, uids, label, warned = false, force = false) {
     label: 'Deleting ' + messageCountLabel(candidates.length) + ' permanently',
     doneLabel: 'Deleted ' + messageCountLabel(candidates.length) + ' permanently',
     uids: candidates,
-    run: api => api.purgeMessages(candidates)
+    run: api => api.purgeMessages(candidates, folder, {approveServerDelete: true})
   });
 }
 
@@ -126,7 +126,7 @@ function queuePurge(id, uids, label, warned = false, force = false) {
 // native host into the configured directory (the sandbox picks
 // collision-free names). Row-level failures are tagged onto their rows;
 // `finalize` decides what happens to the originals once the writes land.
-function queueNativeSave(id, dir, uids, finalize) {
+function queueNativeSave(id, sourceFolder, dir, uids, finalize) {
   const candidates = uids.map(Number).filter(uid => !uidBusy(id, uid));
   if (!candidates.length) {
     return;
@@ -140,23 +140,23 @@ function queueNativeSave(id, dir, uids, finalize) {
     run: async api => {
       const files = [];
       for (const uid of candidates) {
-        files.push({uid, dir, name: uid + '.eml', data: await api.readFile(uid)});
+        files.push({uid, dir, name: uid + '.eml', data: await api.readFile(uid, sourceFolder)});
       }
       const {results} = await writeFiles(files);
-      let saved = 0;
+      const savedUids = [];
       results.forEach((result, i) => {
         if (result?.ok) {
-          saved++;
+          savedUids.push(files[i].uid);
         }
         else {
           el.markRowError([files[i].uid], result?.error || 'write failed');
         }
       });
-      if (saved && finalize) {
-        await finalize(saved, api);
+      if (savedUids.length && finalize) {
+        await finalize(savedUids, api);
       }
-      if (saved < candidates.length) {
-        el.status('Saved ' + messageCountLabel(saved) + ' — the rest failed', true);
+      if (savedUids.length < candidates.length) {
+        el.status('Saved ' + messageCountLabel(savedUids.length) + ' — the rest failed', true);
       }
     }
   });
@@ -173,37 +173,36 @@ function queueNativeSave(id, dir, uids, finalize) {
 // sync. force is required — the save job still owns these uids while its
 // finalize runs inside it.
 async function runOverrideAction(id, name, uids, token, override, spec) {
-  const count = uids.length;
   const target = findSpecialDir(currentDirs(id), spec);
   const inTarget = target === name;
   if (inTarget) {
-    queueNativeSave(id, override.path, uids, async saved => {
+    queueNativeSave(id, name, override.path, uids, async savedUids => {
       if (override.remove) {
-        queuePurge(id, uids, name, true, true);
+        queuePurge(id, name, savedUids, name, true, true);
       }
       else {
-        const choice = await el.askAfterSave(saved, name, {move: false});
+        const choice = await el.askAfterSave(savedUids.length, name, {move: false});
         if (choice === 'deleted') {
-          queuePurge(id, uids, name, true, true);
+          queuePurge(id, name, savedUids, name, true, true);
         }
       }
     });
     return;
   }
-  queueNativeSave(id, override.path, uids, async saved => {
+  queueNativeSave(id, name, override.path, uids, async savedUids => {
     if (override.remove) {
-      queuePurge(id, uids, name, true, true);
+      queuePurge(id, name, savedUids, name, true, true);
     }
     else {
-      const choice = await el.askAfterSave(saved, spec.label, {move: !!target});
+      const choice = await el.askAfterSave(savedUids.length, spec.label, {move: !!target});
       if (choice === 'deleted') {
-        queuePurge(id, uids, name, true, true);
+        queuePurge(id, name, savedUids, name, true, true);
       }
       else if (choice === 'move' && target) {
         queueMove(
-          id, name, uids, target,
-          `Moving ${messageCountLabel(count)} to ${target}`,
-          `Moved ${messageCountLabel(count)} to ${target}`,
+          id, name, savedUids, target,
+          `Moving ${messageCountLabel(savedUids.length)} to ${target}`,
+          `Moved ${messageCountLabel(savedUids.length)} to ${target}`,
           {force: true}
         );
       }
@@ -217,7 +216,7 @@ async function runOverrideAction(id, name, uids, token, override, spec) {
 async function runTrashAction(id, name, uids, token, trashDir) {
   const count = uids.length;
   if (trashDir === name) {
-    await queuePurge(id, uids, trashDir);
+    await queuePurge(id, trashDir, uids, trashDir);
     return;
   }
   await queueMove(

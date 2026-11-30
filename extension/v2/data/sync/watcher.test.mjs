@@ -34,6 +34,7 @@ const ev = (operation, src, origin = 'client') =>
   assert.equal(e.folder, 'INBOX');
   assert.equal(e.uid, 7);
   assert.equal(e.msgid, null, 'the file is gone — the watcher cannot read it');
+  assert.equal(e.canonical, true, 'a canonical file may recover its snapshot identity');
   assert.ok(!Number.isNaN(Date.parse(e.at)), 'the entry is timestamped');
   ok("'delete' under the account dir parses (the feed actually fires)");
 }
@@ -122,6 +123,8 @@ const ev = (operation, src, origin = 'client') =>
     ev('delete', `acc/Work/cur/${marker}`), {account: 'acc'});
   assert.deepEqual(out.map(e => [e.folder, e.uid]), [['Work', 5]],
     'the tombstone keys by the folder the file sat in');
+  assert.equal(out[0].canonical, false,
+    'a foreign marker must not borrow Work/5\'s snapshot identity');
   ok('marker files tombstone under their holding folder');
 }
 

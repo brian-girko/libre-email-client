@@ -254,14 +254,33 @@ function mockStore(snapshot, listings, delimiter = '/', failRenames = false, pre
         if (!folder || !Number.isInteger(uid) || uid <= 0) {
           continue;
         }
-        const entry = {folder, uid, msgid: raw.msgid ?? null, at: raw.at ?? null};
+        const entry = {
+          folder, uid, msgid: raw.msgid ?? null, at: raw.at ?? null,
+          ...(raw.uidvalidity != null ? {uidvalidity: raw.uidvalidity} : {}),
+          ...(typeof raw.approved === 'boolean' ? {approved: raw.approved} : {}),
+          ...(raw.foreign === true ? {foreign: true} : {})
+        };
         const i = this.tomb.findIndex(e => e.folder === folder && Number(e.uid) === uid);
-        if (i >= 0) {
-          this.tomb[i] = entry;
-        }
-        else {
+        if (i < 0) {
           this.tomb.push(entry);
+          continue;
         }
+        const prev = this.tomb[i];
+        const epochChanged = entry.uidvalidity != null && prev.uidvalidity != null &&
+          entry.uidvalidity !== prev.uidvalidity;
+        const identityChanged = !!entry.msgid && !!prev.msgid && entry.msgid !== prev.msgid;
+        if (epochChanged || identityChanged) {
+          this.tomb[i] = entry;
+          continue;
+        }
+        if (entry.msgid && !prev.msgid) prev.msgid = entry.msgid;
+        if (entry.uidvalidity != null && prev.uidvalidity == null) prev.uidvalidity = entry.uidvalidity;
+        if (entry.approved === true || (prev.approved == null && entry.approved != null)) {
+          prev.approved = entry.approved;
+        }
+        if (entry.foreign === true) prev.foreign = true;
+        else delete prev.foreign;
+        if (entry.at && (!prev.at || entry.at > prev.at)) prev.at = entry.at;
       }
       return (entries ?? []).length;
     },
@@ -280,6 +299,7 @@ function mockStore(snapshot, listings, delimiter = '/', failRenames = false, pre
     // same-folder call with keepFmd5 false, the fresh uid and the fresh
     // server row's flags
     moves: [],
+    removed: [],
     // every renameMessage call — {folder, entry, patch}: the reflag exec's
     // local rename; the entry's flags adopt the patch
     renames: [],
@@ -318,7 +338,8 @@ function mockStore(snapshot, listings, delimiter = '/', failRenames = false, pre
     async fileSize(entry) {
       return entry.raw.length;
     },
-    async removeMessage() {
+    async removeMessage(entry) {
+      this.removed.push(entry);
       return false;   // the wedged-FS failure mode
     },
     async moveMessage(srcFolder, entry, dstFolder, uid, opts) {
@@ -341,6 +362,7 @@ function mockStore(snapshot, listings, delimiter = '/', failRenames = false, pre
         bytes: raw?.byteLength ?? null,
         fmd5: opts?.fmd5 ?? null
       });
+      return {fileName: `${folder}-${uid}`, path: `${folder}/cur/${folder}-${uid}`};
     },
     async writeUidValidity() {},
     async saveState(snap) {
@@ -2736,8 +2758,8 @@ const emptyFolders = () => ({
 // ---- scenario T2: a purged pending-move copy is not re-fetched -------------
 // The replayed server MOVE assigns the moved message a FRESH uid, and the
 // kept local copy is paired onto it. When the user purges that copy while
-// the run applies (the client's purge tombstone keyed by the folder the
-// file sat in under its OLD uid), the pairing falls back — and the old
+// the run applies (the client's purge tombstone keyed by the marker's
+// source folder under its OLD uid), the pairing falls back — and the old
 // fallback re-FETCHED the fresh uid, resurrecting the deleted mail before
 // the run ended. The fallback now consults the tombstone (the per-folder
 // post-apply reload keeps it fresh), pins the one unclaimed fresh uid, and
@@ -2770,13 +2792,13 @@ const emptyFolders = () => ({
   const store = mockStore(snapshot, listings);
   // the purge lands while the run replays the move: the marker file goes
   // (unreadable from here on) and the durable tombstone is written under
-  // the folder the file sat in with its OLD uid
+  // the marker's source folder with its OLD uid
   const baseMoveMail = mail.moveMail.bind(mail);
   const marker = listings.get('Work').interlopers[0];
   mail.moveMail = async (uid, mailbox) => {
     const fresh = await baseMoveMail(uid, mailbox);
     marker.raw = null;   // the file is gone: no size, no bytes to keep
-    await store.addTombstones([{folder: 'Work', uid: 5, msgid: m5,
+    await store.addTombstones([{folder: 'INBOX', uid: 5, msgid: m5,
       at: new Date().toISOString()}]);
     return fresh;
   };
@@ -2804,6 +2826,207 @@ const emptyFolders = () => ({
   const snap = store.saved[0];
   assert.ok(snap.folders.Work.messages[11],
     'the fresh uid is in the snapshot — the next run sees the deletion diff');
+}
+
+// ---- scenario T3: a moved server identity keeps its tombstone ---------------
+// The source uid can leave the server while the same message remains live
+// under a fresh destination uid. Cleanup must follow msgid across folders;
+// clearing on the missing source uid alone re-opens the resurrection window.
+{
+  const m5 = await idOf('m5');
+  const server = new Map([
+    ['INBOX', dirState(1000, 9, [])],
+    ['Trash', dirState(2000, 10, [[9, 'm5']])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      INBOX: {uidvalidity: 1000, uidnext: 9, messages: {
+        5: {msgid: m5, flags: []}
+      }},
+      Trash: {uidvalidity: 2000, uidnext: 9, messages: {}}
+    }
+  };
+  const listings = new Map([
+    ['INBOX', listing([])],
+    ['Trash', listing([])]
+  ]);
+  const tombstones = [{folder: 'INBOX', uid: 5, msgid: m5, uidvalidity: 1000}];
+  const store = mockStore(snapshot, listings, '/', false, {}, [], tombstones);
+  const engine = createSync(mockMail(server), store, {log: quietLog});
+  const {summary} = await engine.run();
+
+  assert.equal(summary.failed, 0);
+  assert.deepEqual(store.written, [], 'the tombstoned identity is not written back locally');
+  assert.equal(store.saved[0].folders.Trash.messages[9].msgid, m5);
+  assert.deepEqual(store.tomb.map(e => `${e.folder}/${e.uid}`), ['INBOX/5'],
+    'the message still exists as Trash/9, so its deletion identity survives');
+}
+
+// ---- scenario T4: client-approved purges bypass the headless gate -----------
+// The native-save override and permanent-delete dialog already authorize the
+// server purge. A second generic gate must not auto-decline it when no sync
+// interface is open.
+{
+  const m5 = await idOf('m5');
+  const server = new Map([
+    ['INBOX', dirState(1000, 9, [[5, 'm5']])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      INBOX: {uidvalidity: 1000, uidnext: 9, messages: {
+        5: {msgid: m5, flags: []}
+      }}
+    }
+  };
+  const listings = new Map([['INBOX', listing([])]]);
+  const tombstones = [{
+    folder: 'INBOX', uid: 5, msgid: m5, uidvalidity: 1000, approved: true
+  }];
+  const mail = mockMail(server);
+  const store = mockStore(snapshot, listings, '/', false, {}, [], tombstones);
+  const engine = createSync(mail, store, {
+    log: quietLog,
+    confirmPurge() { throw new Error('approved purge must not ask again'); }
+  });
+  const {summary} = await engine.run();
+
+  assert.equal(summary.failed, 0);
+  assert.equal(summary.serverDeletes, 1);
+  assert.deepEqual(mail.deletes, [{folder: 'INBOX', uids: [5]}]);
+  assert.deepEqual(store.tomb, [], 'the confirmed server deletion spends the tombstone');
+}
+
+// ---- scenario T5: a foreign marker never owns the holding folder's uid ------
+{
+  const m5 = await idOf('m5');
+  const server = new Map([
+    ['INBOX', dirState(1000, 9, [[5, 'm5']])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {INBOX: {uidvalidity: 1000, uidnext: 9, messages: {}}}
+  };
+  const listings = new Map([['INBOX', listing([])]]);
+  const tombstones = [{
+    folder: 'INBOX', uid: 5, msgid: '<foreign@example.com>', foreign: true, approved: true
+  }];
+  const mail = mockMail(server);
+  const store = mockStore(snapshot, listings, '/', false, {}, [], tombstones);
+  const engine = createSync(mail, store, {log: quietLog});
+  const {summary} = await engine.run();
+
+  assert.equal(summary.failed, 0);
+  assert.deepEqual(mail.deletes, [], 'an unrelated INBOX/5 must not be purged');
+  assert.deepEqual(store.written.map(write => write.uid), [5],
+    'the real server message is still pulled normally');
+}
+
+// ---- scenario T6: a damaged deletion journal fails the sync closed ---------
+{
+  const server = new Map([['INBOX', dirState(1000, 9, [[5, 'm5']])]]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {INBOX: {uidvalidity: 1000, uidnext: 9, messages: {}}}
+  };
+  const store = mockStore(snapshot, new Map([['INBOX', listing([])]]));
+  store.loadTombstones = async () => { throw new Error('invalid tombstone file'); };
+  const engine = createSync(mockMail(server), store, {log: quietLog});
+  await assert.rejects(engine.run(), /invalid tombstone file/);
+  assert.deepEqual(store.written, [], 'no message is pulled from an unreadable journal');
+  assert.deepEqual(store.saved, [], 'no snapshot is committed');
+}
+
+// ---- scenario T7: a purge landing during the write has its landing undone -
+{
+  const m5 = await idOf('m5');
+  const server = new Map([['INBOX', dirState(1000, 9, [[5, 'm5']])]]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {INBOX: {uidvalidity: 1000, uidnext: 9, messages: {}}}
+  };
+  const store = mockStore(snapshot, new Map([['INBOX', listing([])]]));
+  const write = store.writeMessage.bind(store);
+  store.writeMessage = async (...args) => {
+    const written = await write(...args);
+    await store.addTombstones([{
+      folder: 'INBOX', uid: 5, msgid: m5, uidvalidity: 1000,
+      at: new Date().toISOString()
+    }]);
+    return written;
+  };
+  const engine = createSync(mockMail(server), store, {log: quietLog});
+  const {summary} = await engine.run();
+
+  assert.equal(summary.failed, 0);
+  assert.equal(summary.skipped, 1);
+  assert.equal(store.written.length, 1, 'the pull reached the write before the purge landed');
+  assert.equal(store.removed.length, 1, 'the just-created file is removed again');
+  assert.equal(store.removed[0].path, store.written[0].folder + '/cur/' + store.written[0].folder + '-5');
+  assert.equal(store.saved[0].folders.INBOX.messages[5].msgid, m5);
+  assert.deepEqual(store.tomb.map(entry => `${entry.folder}/${entry.uid}`), ['INBOX/5']);
+}
+
+// ---- scenario T8: a tombstoned uid with a recreated local file is purged ----
+{
+  const m5 = await idOf('m5');
+  const server = new Map([['INBOX', dirState(1000, 9, [[5, 'm5']])]]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {INBOX: {uidvalidity: 1000, uidnext: 9, messages: {
+      5: {msgid: m5, flags: []}
+    }}}
+  };
+  const entry = fileEntry(makeFilename('INBOX', 5, []), 5, md5hex('INBOX'), rawOf('m5'));
+  const listings = new Map([['INBOX', listing([entry])]]);
+  const tombstones = [{
+    folder: 'INBOX', uid: 5, msgid: m5, uidvalidity: 1000, approved: true
+  }];
+  const mail = mockMail(server);
+  const store = mockStore(snapshot, listings, '/', false, {}, [], tombstones);
+  const engine = createSync(mail, store, {log: quietLog});
+  const {plan, summary} = await engine.run();
+
+  assert.equal(summary.failed, 0);
+  assert.ok(plan.ops.some(op => op.kind === 'purgeLocal' && op.uid === 5));
+  assert.ok(plan.ops.some(op => op.kind === 'deleteServer' && op.uid === 5));
+  assert.deepEqual(mail.deletes, [{folder: 'INBOX', uids: [5]}]);
+  assert.deepEqual(store.tomb, []);
+}
+
+// ---- scenario T9: an orphaned marker of deleted mail is never re-uploaded --
+{
+  const m5 = await idOf('m5');
+  const server = new Map([
+    ['INBOX', dirState(1000, 9, [])],
+    ['Work', dirState(2000, 11, [])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      INBOX: {uidvalidity: 1000, uidnext: 9, messages: {}},
+      Work: {uidvalidity: 2000, uidnext: 11, messages: {}}
+    }
+  };
+  const marker = fileEntry(
+    makeFilename('INBOX', 5, [], {unique: 'u5', fmd5: md5hex('INBOX')}),
+    5, md5hex('INBOX'), rawOf('m5'));
+  const listings = new Map([
+    ['INBOX', listing([])],
+    ['Work', listing([], [marker])]
+  ]);
+  const tombstones = [{folder: 'INBOX', uid: 5, msgid: m5, uidvalidity: 1000}];
+  const mail = mockMail(server);
+  const store = mockStore(snapshot, listings, '/', false, {}, [], tombstones);
+  const engine = createSync(mail, store, {log: quietLog});
+  const {plan, summary} = await engine.run();
+
+  assert.equal(summary.failed, 0);
+  assert.ok(plan.ops.some(op => op.kind === 'purgeLocal' && op.folder === 'Work'));
+  assert.equal(plan.ops.some(op => op.kind === 'append'), false,
+    'a tombstoned orphan marker must never be uploaded');
+  assert.equal(server.get('Work').rows.size, 0);
 }
 
 console.log('sync.test: all scenarios pass');

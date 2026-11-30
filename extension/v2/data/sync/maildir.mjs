@@ -40,7 +40,7 @@
 'use strict';
 
 import {loadSnapshot, saveSnapshot} from './snapshot.mjs';
-import {loadTombstones as loadTombstoneList, saveTombstones as saveTombstoneList, tombKey, tombstoneEntry} from './tombstones.mjs';
+import {loadTombstones as loadTombstoneList, updateTombstones, tombKey, tombstoneEntry} from './tombstones.mjs';
 import {loadPendingPulls as loadPendingPullList, savePendingPulls as savePendingPullList, pullKey, pendingPullEntry} from './pending-pulls.mjs';
 
 const FLAG_LETTERS = new Map([
@@ -529,7 +529,7 @@ export async function listLocal(fs, maildir, folder) {
  *   folder's own md5; a routed pull passes the SOURCE folder's md5, so the
  *   file written into the destination carries the pending-move marker
  *   (the interloper the sync engine replays as a server MOVE)
- * @returns {Promise<{fileName:string}>}
+ * @returns {Promise<{fileName:string, path:string}>}
  */
 export async function writeMessage(fs, maildir, folder, uid, flags, raw, opts = {}) {
   const now = Date.now();
@@ -555,7 +555,7 @@ export async function writeMessage(fs, maildir, folder, uid, flags, raw, opts = 
   const finalName = bare ? name.replace(/,I=2,$/, '') : name;
   const destPath = (bare ? maildir.new : maildir.cur) + '/' + finalName;
   await fs.writer.move(tmpPath, destPath);
-  return {fileName: finalName};
+  return {fileName: finalName, path: destPath};
 }
 
 /**
@@ -623,8 +623,11 @@ export async function removeMessage(fs, entry) {
   try {
     return await fs.writer.remove(entry.path);
   }
-  catch {
-    return false;
+  catch (error) {
+    if (error?.name === 'NotFoundError' || /not found|no such file/i.test(String(error?.message ?? error))) {
+      return false;
+    }
+    throw error;
   }
 }
 
@@ -735,10 +738,8 @@ export class MaildirStore {
 
   /**
    * The account's tombstone list (<slug>/.tombstones.json): messages deleted
-   * locally that the sync engine must never pull back. Written at the moment
-   * of deletion (client purges, the offscreen fs-event watcher), consulted by
-   * plan()/pull writers, pruned by the engine at commit time. Missing/corrupt
-   * → [] — the list is advisory memory, never worth failing a sync.
+   * locally that the sync engine must never pull back. Missing → []; an
+   * unreadable or malformed journal throws so a sync fails closed.
    * @returns {Promise<object[]>}
    */
   async loadTombstones() {
@@ -746,52 +747,72 @@ export class MaildirStore {
   }
 
   /**
-   * Merges entries into the tombstone file (dedupe by folder/uid — an
-   * already-known deletion keeps its record; a fresh entry with a msgid the
-   * old one lacks fills it in, a newer `at` timestamp wins).
-   * @param {object[]} entries {folder, uid, msgid?, at?}
+   * Merges entries into the tombstone file in one serialized transaction.
+   * A different msgid or uidvalidity for the same folder/uid means the old
+   * UID was reused, so the fresh deletion replaces the stale identity.
+   * @param {object[]} entries {folder, uid, msgid?, at?, uidvalidity?, approved?}
    * @returns {Promise<number>} NEW entries added
    */
   async addTombstones(entries) {
-    const existing = await loadTombstoneList(this.fs, this.account);
-    const byKey = new Map(existing.map(e => [tombKey(e.folder, e.uid), e]));
     let added = 0;
-    for (const raw of entries ?? []) {
-      const entry = tombstoneEntry(raw);
-      if (!entry) {
-        continue;
-      }
-      const prev = byKey.get(tombKey(entry.folder, entry.uid));
-      if (prev) {
+    await updateTombstones(this.fs, this.account, existing => {
+      const byKey = new Map(existing.map(e => [tombKey(e.folder, e.uid), e]));
+      for (const raw of entries ?? []) {
+        const entry = tombstoneEntry(raw);
+        if (!entry) {
+          continue;
+        }
+        const key = tombKey(entry.folder, entry.uid);
+        const prev = byKey.get(key);
+        if (!prev) {
+          byKey.set(key, entry);
+          added++;
+          continue;
+        }
+        const epochChanged = entry.uidvalidity != null && prev.uidvalidity != null &&
+          entry.uidvalidity !== prev.uidvalidity;
+        const identityChanged = !!entry.msgid && !!prev.msgid && entry.msgid !== prev.msgid;
+        if (epochChanged || identityChanged) {
+          byKey.set(key, entry);
+          continue;
+        }
         if (entry.msgid && !prev.msgid) {
           prev.msgid = entry.msgid;
+        }
+        if (entry.uidvalidity != null && prev.uidvalidity == null) {
+          prev.uidvalidity = entry.uidvalidity;
+        }
+        if (entry.approved === true || (prev.approved == null && entry.approved != null)) {
+          prev.approved = entry.approved;
+        }
+        if (entry.foreign === true) {
+          prev.foreign = true;
+        }
+        else {
+          delete prev.foreign;
         }
         if (entry.at && (!prev.at || entry.at > prev.at)) {
           prev.at = entry.at;
         }
-        continue;
       }
-      byKey.set(tombKey(entry.folder, entry.uid), entry);
-      added++;
-    }
-    await saveTombstoneList(this.fs, this.account, [...byKey.values()]);
+      return {entries: [...byKey.values()], changed: true};
+    });
     return added;
   }
 
   /**
-   * Removes tombstone entries. With no predicate the whole list is cleared;
-   * with one, an entry the predicate accepts is removed (the sync engine's
-   * commit-time prune keeps everything it could not resolve).
+   * Removes tombstone entries atomically. With no predicate the whole list
+   * is cleared; with one, only entries the predicate accepts are removed.
    * @param {(entry: object) => boolean} [removeFn]
    * @returns {Promise<number>} entries removed
    */
   async clearTombstones(removeFn = null) {
-    const existing = await loadTombstoneList(this.fs, this.account);
-    const kept = removeFn ? existing.filter(e => !removeFn(e)) : [];
-    const removed = existing.length - kept.length;
-    if (removed) {
-      await saveTombstoneList(this.fs, this.account, kept);
-    }
+    let removed = 0;
+    await updateTombstones(this.fs, this.account, existing => {
+      const kept = removeFn ? existing.filter(e => !removeFn(e)) : [];
+      removed = existing.length - kept.length;
+      return {entries: kept, changed: removed > 0};
+    });
     return removed;
   }
 

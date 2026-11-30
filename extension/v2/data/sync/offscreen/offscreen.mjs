@@ -95,7 +95,7 @@
 
 import {createClient} from './client.mjs';
 import {prepare} from '/core/fs.mjs';
-import {MaildirStore, isIgnoredFolder, normalizeFolderPath} from '../maildir.mjs';
+import {MaildirStore, isIgnoredFolder, md5hex, normalizeFolderPath} from '../maildir.mjs';
 import {tombstonesFromFsEvent} from '../watcher.mjs';
 import {createSync} from './sync.mjs';
 import {runAllFilters} from '../filters/run.mjs';
@@ -371,13 +371,12 @@ const miningBatch = Math.max(1,
 //
 // The client's purgeMessages writes the durable tombstone entry BEFORE it
 // removes the file, and the engine re-reads the file at pull-chunk
-// boundaries — but a deletion that bypasses purgeMessages (another client
-// page removing a message file directly) would only surface at the NEXT
-// sync. While a session is live this listener watches fs-events for
-// message-file removals under the ACTIVE account dir and feeds the
-// running engines instantly. The event→entry parsing lives in
-// ../watcher.mjs (pure, unit-tested); this listener only owns the
-// delivery. The engine's own ops emit origin 'offscreen' and never match.
+// boundaries. A deletion that bypasses purgeMessages (another client page
+// removing a message file directly) is persisted here as well, then fed to
+// the running engines instantly. The event→entry parsing lives in
+// ../watcher.mjs (pure, unit-tested); this listener owns identity recovery
+// and durable delivery. The engine's own ops emit origin 'offscreen' and
+// never match.
 //
 // The gateway spells removals operation:'delete' (core/fs.mjs fsRemove —
 // the vocabulary is 'create' | 'change' | 'delete' | 'move'). An earlier
@@ -388,14 +387,33 @@ const miningBatch = Math.max(1,
 let watcherStore = null;      // the live session's MaildirStore (or null)
 const liveEngines = new Set(); // engines created by the current session
 
-chrome.runtime.onMessage.addListener(msg => {
+chrome.runtime.onMessage.addListener(async msg => {
   if (!watcherStore || msg?.type !== 'fs-event') {
     return;   // no session running, or not an fs-event — nothing to do
   }
   try {
-    const account = watcherStore.account ?? watcherStore.slug;
-    const entries = tombstonesFromFsEvent(msg,
-      {account, delimiter: watcherStore.delimiter});
+    const store = watcherStore;
+    const account = store.account ?? store.slug;
+    const rawEntries = tombstonesFromFsEvent(msg,
+      {account, delimiter: store.delimiter});
+    if (!rawEntries.length) {
+      return;
+    }
+    let entries = rawEntries;
+    if (rawEntries.some(entry => entry.fmd5 && entry.fmd5 !== md5hex(entry.folder))) {
+      const folders = await store.listFolders().catch(() => []);
+      entries = rawEntries.map(entry => {
+        if (!entry.fmd5 || entry.fmd5 === md5hex(entry.folder)) {
+          return entry;
+        }
+        const owner = folders.find(folder => md5hex(folder) === entry.fmd5) ?? null;
+        return owner
+          ? {...entry, folder: owner, canonical: true, fmd5: null}
+          : {...entry, canonical: false, foreign: true};
+      });
+    }
+    // Feed the live engine first so a slow journal write cannot reopen the
+    // mid-sync pull race, then persist for failed runs and future syncs.
     for (const entry of entries) {
       for (const engine of liveEngines) {
         try {
@@ -405,6 +423,37 @@ chrome.runtime.onMessage.addListener(msg => {
       }
       engineLog('sync',
         `tombstoned ${entry.folder}/${entry.uid} (deleted outside the engine while syncing)`);
+    }
+    // Canonical files can recover their stable identity from the last
+    // committed snapshot; unresolved foreign markers remain identity-only
+    // and never own the holding folder's uid.
+    let snapshot = null;
+    let existing = [];
+    try { snapshot = await store.loadState(); } catch {}
+    try { existing = await store.loadTombstones(); } catch {}
+    const known = new Set(existing.map(entry => `${entry.folder}/${Number(entry.uid)}`));
+    const durable = entries
+      .filter(({canonical, ...entry}) => !known.has(`${entry.folder}/${Number(entry.uid)}`))
+      .map(({canonical, fmd5, foreign, ...entry}) => {
+        if (!canonical) {
+          return {...entry, ...(foreign ? {foreign: true} : {})};
+        }
+        const state = snapshot?.folders?.[entry.folder] ?? null;
+        return {
+          ...entry,
+          msgid: state?.messages?.[entry.uid]?.msgid ?? null,
+          ...(state?.uidvalidity != null ? {uidvalidity: state.uidvalidity} : {})
+        };
+      });
+    if (durable.length) {
+      try {
+        await store.addTombstones(durable);
+      }
+      catch (error) {
+        engineLog('sync',
+          `tombstone persistence FAILED for ${durable.map(e => `${e.folder}/${e.uid}`).join(', ')}: ${error?.message || error}`,
+          'warn');
+      }
     }
   }
   catch {}

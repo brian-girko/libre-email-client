@@ -20,7 +20,7 @@
 
 'use strict';
 
-import {folderFor, parseFilename} from './maildir.mjs';
+import {folderFor, md5hex, parseFilename} from './maildir.mjs';
 
 /**
  * The tombstone entries one fs-event implies, or [] when the event is not
@@ -30,9 +30,9 @@ import {folderFor, parseFilename} from './maildir.mjs';
  * @param {{account?: string, delimiter?: string}} ctx the session's account
  *   dir (the maildir slug — root-relative paths start with it) and the
  *   account's IMAP hierarchy delimiter
- * @returns {{folder: string, uid: number, msgid: null, at: string}[]} the
- *   entries to feed the live engines; msgid is null (the file is already
- *   gone — the durable tombstone a purge wrote carries the msgid)
+ * @returns {{folder: string, uid: number, msgid: null, at: string,
+ *   fmd5: string|null, canonical: boolean}[]} the entries to persist and
+ *   feed the live engines; msgid is null because the file is already gone
  */
 export function tombstonesFromFsEvent(msg, {account, delimiter = '/'} = {}) {
   if (!msg || msg.type !== 'fs-event' ||
@@ -54,10 +54,16 @@ export function tombstonesFromFsEvent(msg, {account, delimiter = '/'} = {}) {
   if (!parsed || !Number.isInteger(parsed.uid) || parsed.uid <= 0) {
     return [];   // not a message file (a dropped .txt, a stray name, …)
   }
+  const folder = folderFor(segs[0], delimiter);
   return [{
-    folder: folderFor(segs[0], delimiter),
+    folder,
     uid: parsed.uid,
     msgid: null,
-    at: new Date().toISOString()
+    at: new Date().toISOString(),
+    fmd5: parsed.fmd5,
+    // Only a canonical file owns this folder/uid. A foreign-FMD5 marker is
+    // still journaled under its holding folder for the moved-copy veto, but
+    // it must not borrow that folder's snapshot identity.
+    canonical: parsed.fmd5 === md5hex(folder)
   }];
 }

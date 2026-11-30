@@ -399,30 +399,65 @@ export function createSync(mail, store, {account = null, log = console.log, onPr
   const tombLive = new Map();    // `${folder}/${uid}` → entry, fed mid-run
   const tombKey = (folder, uid) => `${folder}/${Number(uid)}`;
 
-  const tombIndex = entry => {
-    tombByUid.set(tombKey(entry.folder, entry.uid), entry);
-    if (entry.msgid && !tombByMsgid.has(entry.msgid)) {
-      tombByMsgid.set(entry.msgid, entry);
+  const tombMerge = entry => {
+    const normalized = {
+      folder: entry.folder,
+      uid: Number(entry.uid),
+      msgid: entry.msgid || null,
+      at: entry.at || null,
+      ...(entry.uidvalidity != null ? {uidvalidity: Number(entry.uidvalidity)} : {}),
+      ...(typeof entry.approved === 'boolean' ? {approved: entry.approved} : {}),
+      ...(entry.foreign === true ? {foreign: true} : {})
+    };
+    const key = tombKey(normalized.folder, normalized.uid);
+    const prev = tombByUid.get(key);
+    // A watcher entry often has no msgid/approval because the file is
+    // already gone. Merge those missing fields from the durable record
+    // instead of overwriting them; a genuinely different identity replaces
+    // the old UID's tombstone.
+    const identityChanged = !!prev && !!normalized.msgid && !!prev.msgid &&
+      normalized.msgid !== prev.msgid;
+    const epochChanged = !!prev && normalized.uidvalidity != null && prev.uidvalidity != null &&
+      normalized.uidvalidity !== prev.uidvalidity;
+    const merged = prev && !identityChanged && !epochChanged ? {
+      ...prev,
+      ...normalized,
+      msgid: normalized.msgid ?? prev.msgid,
+      at: normalized.at ?? prev.at,
+      ...(normalized.uidvalidity == null && prev.uidvalidity != null
+        ? {uidvalidity: prev.uidvalidity} : {}),
+      ...(normalized.approved == null && prev.approved != null
+        ? {approved: prev.approved} : {})
+    } : normalized;
+    if (normalized.foreign !== true) {
+      delete merged.foreign;
     }
+    tombByUid.set(key, merged);
+    if (prev?.msgid && prev.msgid !== merged.msgid && tombByMsgid.get(prev.msgid) === prev) {
+      tombByMsgid.delete(prev.msgid);
+    }
+    if (merged.msgid) {
+      const indexed = tombByMsgid.get(merged.msgid);
+      if (!indexed || indexed === prev) {
+        tombByMsgid.set(merged.msgid, merged);
+      }
+    }
+    return merged;
   };
 
   /** (re)load from the file — merge, never replace: a mid-run watcher feed
-   *  (tombLive) is fresher than the file and must survive the refresh
-   *  (the client's purge wrote the durable entry itself, but a deletion by
-   *  another context did not) */
+   *  (tombLive) is fresher than the file and must survive the refresh.
+   *  A damaged journal throws: failing the run is safer than resurrecting
+   *  mail whose deletion record could not be read. */
   async function loadTombstones() {
     tombByUid.clear();
     tombByMsgid.clear();
-    let entries = [];
-    try {
-      entries = await store.loadTombstones();
-    }
-    catch {}
+    const entries = await store.loadTombstones();
     for (const e of entries) {
-      tombIndex({folder: e.folder, uid: e.uid, msgid: e.msgid || null, at: e.at || null});
+      tombMerge(e);
     }
     for (const entry of tombLive.values()) {
-      tombIndex(entry);
+      tombMerge(entry);
     }
   }
 
@@ -434,7 +469,7 @@ export function createSync(mail, store, {account = null, log = console.log, onPr
   function tombFor(folder, uid, msgid = null, {byUid = true} = {}) {
     if (byUid) {
       const hit = tombByUid.get(tombKey(folder, uid));
-      if (hit) {
+      if (hit && hit.foreign !== true) {
         return hit;
       }
     }
@@ -1483,6 +1518,31 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       for (const [uid, row] of F.server) {
         const k = messages[uid] ?? null;
         const entry = F.local?.entries.get(uid) ?? null;
+        let localId = null;
+        let tomb = tombFor(name, uid, row.msgid ?? k?.msgid ?? null, {byUid: !F.resync});
+        if (!tomb && entry && F.resync) {
+          localId = await localMsgid(entry);
+          if (localId) {
+            tomb = tombFor(name, uid, localId, {byUid: false});
+          }
+        }
+        if (tomb) {
+          // A pull/purge race can recreate the file after the original
+          // deletion. The tombstone remains authoritative until the server
+          // copy is gone, so remove any such local copy as well.
+          if (entry && (!F.resync || (tomb.msgid &&
+            (localId ?? await localMsgid(entry)) === tomb.msgid))) {
+            ops.push({kind: 'purgeLocal', folder: name, uid, entry});
+          }
+          ops.push({
+            kind: 'deleteServer',
+            folder: name,
+            uid,
+            msgid: tomb.msgid ?? k?.msgid ?? row.msgid ?? null,
+            tombstoned: true
+          });
+          continue;
+        }
         if (!k) {
           if (entry) {
             // uid exists on the server but the snapshot has no record;
@@ -1681,6 +1741,12 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
           return;
         }
         const id = await msgidOf(raw);
+        if (id && tombByMsgid.has(id)) {
+          entry.claimed = true;
+          ops.push({kind: 'purgeLocal', folder: name, uid: entry.uid ?? 0, entry});
+          warnings.push(`${name}: "${entry.fileName}" matches a locally deleted message — copy dropped, never uploaded`);
+          return;
+        }
         if (id && (serverIds.has(id) ||
             await msgidServedElsewhere(id, null))) {
           warnings.push(`${name}: dropped file "${entry.fileName}" (${whyQuiet}) duplicates a message already on the server; local copy discarded`);
@@ -1772,6 +1838,14 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
         return true;   // not uploadable; not pending-move work either
       }
       const id = await msgidOf(raw);
+      if (id && tombByMsgid.has(id)) {
+        entry.claimed = true;
+        claimedInterlopers.add(entry);
+        ops.push({kind: 'purgeLocal', folder, uid: entry.uid, entry});
+        await sweepDuplicates(folder, entry);
+        warnings.push(`${folder}: orphan move marker matches a locally deleted message — copy dropped, never uploaded`);
+        return true;
+      }
       // safety net (the sweep above already checked account-wide): if the
       // message somehow already sits in this folder, drop the copy instead
       const F = folders.get(folder);
@@ -1897,6 +1971,20 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
         folder: name,
         messages: listing.entries.size
       });
+    }
+
+    // A client purge that already passed its permanent-delete confirmation
+    // carries explicit approval. Preserve it on every matching server-delete
+    // op so a headless sync does not ask again and auto-decline the deletion
+    // the user just authorized.
+    for (const op of ops) {
+      if (op.kind !== 'deleteServer') {
+        continue;
+      }
+      const tomb = tombFor(op.folder, op.uid, op.msgid);
+      if (tomb?.approved === true) {
+        op.approved = true;
+      }
     }
 
     const plan = {
@@ -2121,26 +2209,40 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       // resurrected by this run's own pulls. A resync pull (`initial`)
       // cannot trust uids: identity by msgid only.
       const mid = await msgidOf(raw);
-      if (tombFor(op.folder, op.uid, mid, {byUid: !op.initial})) {
+      const skip = () => {
         summary.skipped++;
         op.__counted = true;
         onProgress?.({phase: 'apply', op: op.kind, folder: op.folder, done: ++done, total: ops.length});
         emitLog('apply',
           `skipped pull ${op.folder}/${op.uid}: deleted locally (tombstone) — left on the server`);
-        // the skipped row's snapshot identity: the commit still records the
-        // server row (the message stays on the server — its deletion
-        // replays as the next run's gated deleteServer), and the identity
-        // keeps that row from degrading to msgid null
+        // The skipped row's snapshot identity: the commit still records the
+        // server row, so its deletion replays on the next run instead of
+        // degrading to a pull forever.
         recMsgid.set(`${op.folder}/${op.uid}`, mid);
         return false;
+      };
+      if (tombFor(op.folder, op.uid, mid, {byUid: !op.initial})) {
+        return skip();
       }
       // the finder decides the destination on the spot: a routed message
       // is written STRAIGHT into its destination dir with the SOURCE
       // folder's FMD5 (the pending-move marker) — the same end state the
       // old write-into-INBOX-then-rename pass reached, minus the rename
       const dest = (await routeLanding(raw, op.folder, Number(op.uid))) ?? op.folder;
-      await store.writeMessage(dest, op.uid, knownFlags(row?.flags ?? []), raw,
+      if (tombFor(op.folder, op.uid, mid, {byUid: !op.initial})) {
+        return skip();
+      }
+      const written = await store.writeMessage(dest, op.uid, knownFlags(row?.flags ?? []), raw,
         dest === op.folder ? {} : {fmd5: md5hex(op.folder)});
+      // The purge can land between the final check and the tmp→cur/new move.
+      // Re-read after the write and undo this landing if the deletion won.
+      await loadTombstones();
+      if (tombFor(op.folder, op.uid, mid, {byUid: !op.initial})) {
+        if (written?.path) {
+          await store.removeMessage({fileName: written.fileName, path: written.path});
+        }
+        return skip();
+      }
       recMsgid.set(`${op.folder}/${op.uid}`, mid);
       if (String(op.folder || '').toUpperCase() === 'INBOX') {
         landedInbox.add(Number(op.uid));
@@ -2560,13 +2662,14 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
           // (the client's purge, or any removal the fs-event watcher fed
           // in): re-fetching the fresh uid would resurrect the mail the
           // user deleted before the run ends. The tombstone is keyed by
-          // the folder the file sat in under its OLD uid — the arrival
-          // branch's by-uid check cannot match the fresh uid, and its
+          // the marker's source folder under its OLD uid (older journals may
+          // use the holding folder) — the arrival branch's by-uid check
+          // cannot match the fresh uid, and its
           // msgid fallback only fires once the raw is in hand. When the
           // folder holds exactly ONE unclaimed fresh uid the veto can pin
           // it before any download; otherwise the msgid check remains the
           // guard.
-          if (tombFor(F.name, m.oldUid)) {
+          if (tombFor(F.name, m.oldUid) || tombFor(m.from, m.oldUid)) {
             const unclaimed = fresh.filter(c => !c.used &&
               !recMsgid.has(`${F.name}/${c.uid}`));
             if (unclaimed.length === 1) {
@@ -2813,16 +2916,40 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
                 // destination while the bytes are in hand (the snapshot keeps
                 // describing the SERVER row — INBOX/uid — either way)
                 const dest = (await routeLanding(raw, F.name, uid)) ?? F.name;
-                // journal the arrival before its file lands — a run that dies
-                // right after leaves an orphan the journal must vouch
-                await journalPulls(F.name, [Number(uid)], F.uidvalidity ?? null);
-                await store.writeMessage(dest, uid, knownFlags(row.flags), raw,
-                  dest === F.name ? {} : {fmd5: md5hex(F.name)});
-                if (F.name.toUpperCase() === 'INBOX') {
-                  landedInbox.add(uid);
+                if (tombFor(F.name, uid, mid, {byUid: !F.resync})) {
+                  summary.skipped++;
+                  emitLog('apply',
+                    `skipped ${key} (arrived): deleted locally (tombstone) — left on the server`);
                 }
-                folderOf(F.name).added++;
-                emitLog('apply', `pulled ${F.name}/${uid} (arrived during the run)`);
+                else {
+                  // journal the arrival before its file lands — a run that dies
+                  // right after leaves an orphan the journal must vouch
+                  await journalPulls(F.name, [Number(uid)], F.uidvalidity ?? null);
+                  const written = await store.writeMessage(dest, uid, knownFlags(row.flags), raw,
+                    dest === F.name ? {} : {fmd5: md5hex(F.name)});
+                  await loadTombstones();
+                  if (tombFor(F.name, uid, mid, {byUid: !F.resync})) {
+                    if (written?.path) {
+                      try {
+                        await store.removeMessage({fileName: written.fileName, path: written.path});
+                      }
+                      catch (error) {
+                        summary.failed++;
+                        throw error;
+                      }
+                    }
+                    summary.skipped++;
+                    emitLog('apply',
+                      `skipped ${key} (arrived): deleted locally (tombstone) — landing undone`);
+                  }
+                  else {
+                    if (F.name.toUpperCase() === 'INBOX') {
+                      landedInbox.add(uid);
+                    }
+                    folderOf(F.name).added++;
+                    emitLog('apply', `pulled ${F.name}/${uid} (arrived during the run)`);
+                  }
+                }
               }
             }
           }
@@ -2975,19 +3102,54 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
     // deleted mail — the bug this list exists to prevent.
     let tombCleared = 0;
     try {
-      tombCleared = await store.clearTombstones(entry => {
-        const post = postServers.get(entry.folder);
-        if (!post) {
-          // a full run surveys every server folder: a tombstone whose
-          // folder is gone from the server entirely protects nothing
-          return only == null;
+      // A tombstone follows the message identity, not just its original
+      // folder/uid. A server MOVE can remove that uid while the same message
+      // remains live under a fresh uid elsewhere; clearing in that case
+      // re-opens the resurrection window on the next conflict or resync.
+      const postMsgids = new Set();
+      const postIdentity = (name, uid) => {
+        const snapshotId = snapOut.folders[name]?.messages?.[uid]?.msgid ?? null;
+        if (committedFolders.has(name) && snapshotId) {
+          return snapshotId;
         }
-        if (!post.has(Number(entry.uid))) {
+        return postServers.get(name)?.get(uid)?.msgid ?? snapshotId;
+      };
+      for (const [name, post] of postServers) {
+        for (const uid of post.keys()) {
+          const msgid = postIdentity(name, uid);
+          if (msgid) {
+            postMsgids.add(msgid);
+          }
+        }
+      }
+      // A scoped run, or a full run with ignored folders, may not have
+      // surveyed every possible destination. In that mode an absent uid is
+      // not proof the message vanished; only a confirmed server removal or
+      // a proven stale UIDVALIDITY can spend the tombstone.
+      const completeSurvey = only == null && ignoreList.length === 0;
+      tombCleared = await store.clearTombstones(entry => {
+        const uid = Number(entry.uid);
+        if (entry.msgid && postMsgids.has(entry.msgid)) {
+          return false;
+        }
+        if (serverRemovals.get(entry.folder)?.has(uid) &&
+            (!entry.msgid || completeSurvey)) {
           return true;
         }
-        const kMsgid = snapOut.folders[entry.folder]?.messages
-          ?.[Number(entry.uid)]?.msgid ?? null;
-        return !!(entry.msgid && kMsgid && kMsgid !== entry.msgid);
+        const post = postServers.get(entry.folder);
+        if (!post) {
+          return completeSurvey;
+        }
+        const currentEpoch = snapOut.folders[entry.folder]?.uidvalidity ?? null;
+        if (entry.uidvalidity != null && currentEpoch != null &&
+            entry.uidvalidity !== currentEpoch) {
+          return true;   // the old UID space cannot own the current row
+        }
+        if (!post.has(uid)) {
+          return completeSurvey;
+        }
+        const currentId = postIdentity(entry.folder, uid);
+        return !!(entry.msgid && currentId && entry.msgid !== currentId);
       });
     }
     catch (e) {
@@ -3055,22 +3217,29 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
     // on disk vouches for it any more, so the server delete is destructive
     // and ambiguous — the user must confirm it before apply() runs.
     const purges = planned.ops.filter(op => op.kind === 'deleteServer');
-    if (purges.length && typeof confirmPurge === 'function') {
+    const approvedPurges = purges.filter(op => op.approved === true);
+    const gatedPurges = purges.filter(op => op.approved !== true);
+    if (approvedPurges.length) {
+      emitLog('sync',
+        `${approvedPurges.length} local deletion(s) already approved by the client — server purge proceeds`);
+    }
+    if (gatedPurges.length && typeof confirmPurge === 'function') {
       let ok = false;
       try {
-        ok = (await confirmPurge({ops: purges, describe: describeOp, count: purges.length})) === true;
+        ok = (await confirmPurge({ops: gatedPurges, describe: describeOp, count: gatedPurges.length})) === true;
       }
       catch (e) {
         emitLog('sync', `purge gate FAILED (${e?.message || e}) — server deletes declined`, 'warn');
       }
       if (!ok) {
-        planned.ops = planned.ops.filter(op => op.kind !== 'deleteServer');
-        summary.serverDeletes = 0;
-        summary.skipped += purges.length;
-        emitLog('sync', `server purge declined for ${purges.length} message(s) — kept on the server`);
+        planned.ops = planned.ops.filter(op =>
+          op.kind !== 'deleteServer' || op.approved === true);
+        summary.serverDeletes = planned.ops.filter(op => op.kind === 'deleteServer').length;
+        summary.skipped += gatedPurges.length;
+        emitLog('sync', `server purge declined for ${gatedPurges.length} message(s) — kept on the server`);
       }
       else {
-        emitLog('sync', `server purge confirmed for ${purges.length} message(s)`);
+        emitLog('sync', `server purge confirmed for ${gatedPurges.length} message(s)`);
       }
     }
     // Dir-drop gate: a local Maildir whose server folder is gone is only
@@ -3134,14 +3303,20 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
         if (!folder || !Number.isInteger(uid) || uid <= 0) {
           continue;
         }
-        const entry = {folder, uid, msgid: e.msgid || null,
-          at: e.at || new Date().toISOString()};
         const key = tombKey(folder, uid);
         if (!tombByUid.has(key) && !tombLive.has(key)) {
           n++;
         }
-        tombLive.set(key, entry);
-        tombIndex(entry);
+        const merged = tombMerge({
+          folder,
+          uid,
+          msgid: e.msgid || null,
+          at: e.at || new Date().toISOString(),
+          ...(e.uidvalidity != null ? {uidvalidity: e.uidvalidity} : {}),
+          ...(typeof e.approved === 'boolean' ? {approved: e.approved} : {}),
+          ...(e.foreign === true ? {foreign: true} : {})
+        });
+        tombLive.set(key, merged);
       }
       return n;
     }
