@@ -65,12 +65,12 @@
 // Bookkeeping: the scheduler's submissions reach the engine directly,
 // and the engine's 'sync-request-accepted' broadcast clears their marks
 // through dirty.mjs at acceptance — the same path every other submitter
-// uses (a merged/folded outcome counts as accepted: a survivor or a
-// covering full run takes the dirs over). The scheduler's own
-// clearDirs()/clearAccount() calls right after its ack stay as an
-// idempotent second wipe; a run that later fails has its marks handed
-// back by the engine's 'sync-pending-dirs' reports, which re-arm the
-// dirty alarm here. Each such report counts as one strike against the
+// uses, and the ONLY clear the scheduler's jobs get: no second wipe of
+// its own after the ack (a clear fired then would erase marks re-stamped
+// by edits submitted after acceptance — edits the in-flight job may
+// never cover). A run that later fails has its marks handed back by the
+// engine's 'sync-pending-dirs' reports, which re-arm the dirty alarm
+// here. Each such report counts as one strike against the
 // account: a dir whose pending state KEEPS failing (a core build without
 // the MOVE export, a wedged gate) would otherwise resubmit the same
 // doomed job every base delay forever, so consecutive strikes double the
@@ -81,7 +81,10 @@
 // Alarms persist beyond the worker's lifetime; the registry does not.
 // On every boot the alarm set is reconciled against the registry and
 // the settings: stale names are dropped, missing full cadences are
-// (re)started, and a disabled switch clears the whole set.
+// (re)started, and a disabled switch clears the whole set. A FAILED
+// registry read aborts the reconcile before any alarm is touched — an
+// unreadable registry is not an empty one (an empty answer would drop
+// every armed alarm as stale), so the next boot/event retries instead.
 //
 // Out-of-cycle triggers: a master.pass write into chrome.storage.session
 // (any page, any write with a value) runs the full-boot sweep — accounts
@@ -112,7 +115,7 @@ import {loadAccounts, decryptPassword, loadGatePrefs} from '/data/sync/client/ac
 import {delimiterFor} from '/data/sync/client/delimiter.mjs';
 import {loadIgnores} from '/data/sync/ignore.mjs';
 import {loadFilters} from '/data/sync/filters/route.mjs';
-import {getNeeded, clearDirs, clearAccount} from '/dirty.mjs';
+import {getNeeded} from '/dirty.mjs';
 
 const ENABLED = 'sync.auto.enabled';
 const FULL_ENABLED = 'sync.auto.fullEnabled';
@@ -312,8 +315,12 @@ function dropAlarm(name) {
 
 // -------------------------------------------------------------- accounts
 
+/** the registry accounts — a FAILED read THROWS: an unreadable registry
+ *  is not an empty one, and the callers' answers to an empty one are
+ *  destructive (boot reconcile and the fire handlers drop what the
+ *  registry does not list) */
 async function registry() {
-  return loadAccounts(null, {decrypt: false}).catch(() => []);
+  return loadAccounts(null, {decrypt: false});
 }
 
 /** the registry account behind either id spelling */
@@ -327,9 +334,10 @@ function accountKeys(acc) {
   return [...new Set([acc.id, acc.slug].filter(Boolean))];
 }
 
-/** the dirty dir stamps of one account, under either key spelling */
+/** the dirty dir stamps of one account, under either key spelling — a
+ *  failed read THROWS (an unreadable store is not an empty one) */
 async function dirtyDirs(id, slug) {
-  const needed = await getNeeded().catch(() => ({}));
+  const needed = await getNeeded();
   return needed[id] || needed[slug] || null;
 }
 
@@ -397,8 +405,12 @@ async function pass(acc) {
  * the dirty store's dir list for the account. An empty list = the marks
  * were cleared meanwhile (a manual run beat the alarm) — nothing to do.
  * After the engine accepts, the submitted dirs leave the dirty store
- * right away: the enqueue clear never sees this message, and marks that
- * landed between the read and the acceptance keep their stamps.
+ * through its 'sync-request-accepted' broadcast — no scheduler-side
+ * clear of its own: a clear fired after this ack would erase marks
+ * re-stamped by edits submitted after acceptance, which the in-flight
+ * job may never cover. A failed registry or dirty-store read is not an
+ * empty one either: the alarm re-arms one delay out and retries, marks
+ * stay.
  */
 function jobDirty(alarm) {
   const task = chain.then(async () => {
@@ -407,14 +419,35 @@ function jobDirty(alarm) {
       return;   // disabled since the arm: marks stay, nothing runs
     }
     const id = alarm.name.slice(DIRTY_PREFIX.length);
-    const acc = findAccount(await registry(), id);
+    let acc;
+    try {
+      acc = findAccount(await registry(), id);
+    }
+    catch (e) {
+      // an unreadable registry is not an empty one: retry next delay
+      // instead of dropping the alarm (and the marks' resync) with it
+      dlog('scheduler', '[scheduler] dirty: registry read failed —',
+        e?.message || e, '— re-arming', id, 'to retry');
+      await armDirty(id, cfg.delayMs, 'dirty retry ' + id).catch(() => {});
+      return;
+    }
     if (!acc) {
       dlog('scheduler', '[scheduler] dirty: no registry account for', id,
         '— alarm dropped');
       await dropAlarm(alarm.name);
       return;
     }
-    const marks = await dirtyDirs(acc.id, acc.slug);
+    let marks;
+    try {
+      marks = await dirtyDirs(acc.id, acc.slug);
+    }
+    catch (e) {
+      // an unreadable dirty store is not an empty one: retry next delay
+      dlog('scheduler', '[scheduler] dirty: store read failed —',
+        e?.message || e, '— re-arming', id, 'to retry');
+      await armDirty(id, cfg.delayMs, 'dirty retry ' + id).catch(() => {});
+      return;
+    }
     const dirs = marks ? Object.keys(marks).sort() : [];
     if (!dirs.length) {
       return;
@@ -437,7 +470,10 @@ function jobDirty(alarm) {
     // the delimiter rides along too (no chrome.storage offscreen-side):
     // the engine seeds its store with the server's hierarchy spelling
     const delimiter = await delimiterFor(acc).catch(() => null);
-    const res = await submitJob({
+    // no scheduler-side clear after the ack: the engine's acceptance
+    // broadcast is the one clear path — a second wipe here would erase
+    // marks re-stamped after acceptance
+    await submitJob({
       type: 'sync-job',
       rid: rid('dirs'),
       kind: 'sync-dirs',
@@ -453,11 +489,6 @@ function jobDirty(alarm) {
       ...(prefs ? {prefs} : {}),
       ...(ignores.length ? {ignores} : {})
     });
-    if (res.started !== false) {
-      await clearDirs(accountKeys(acc), dirs)
-        .catch(e => dlog('scheduler', '[scheduler] dirty: dir clear failed —',
-          e?.message || e));
-    }
   });
   chain = task.catch(() => {});
   return task.catch(e =>
@@ -474,9 +505,10 @@ function jobDirty(alarm) {
  * job as failed) counts one strike and pulls the just-armed alarm
  * forward to the strike-backed retry delay (see fullRunFailed), so the
  * retry is minutes out, not a full cadence later. After an accepted run
- * the account's whole dirty record leaves the store (the full sync
- * covers every dir — the same whole-account wipe the enqueue path
- * applies); a clean run's 'sync-synced' broadcast wipes the strikes.
+ * the account's whole dirty record leaves the store through the engine's
+ * 'sync-request-accepted' broadcast ('sync' clears the whole account —
+ * the full sync covers every dir); a clean run's 'sync-synced' broadcast
+ * wipes the strikes.
  * @param {string|{type:string}} tag the logNextRuns cause tag for the re-arm
  * @param {string} passValue the ALREADY-RESOLVED password — unresolved
  *   (null) retires the cycle after the re-arm; the caller decides skip
@@ -506,11 +538,10 @@ async function submitFull(acc, cfg, tag, passValue) {
     await fullRunFailed(acc, cfg, tag, e?.message || e);
     return;
   }
-  if (res.started !== false) {
-    for (const key of accountKeys(acc)) {
-      await clearAccount(key).catch(() => {});
-    }
-  }
+  // no scheduler-side clearAccount after the ack: the engine's
+  // acceptance broadcast already wipes the account's whole dirty record
+  // ('sync' clears every key spelling) — a second wipe here would erase
+  // marks re-stamped after acceptance
   // a run that settled failed (session death, a dead bridge, an IMAP
   // connect failure) is a strike too: pull the just-armed cadence
   // forward to the strike-backed delay
@@ -595,7 +626,19 @@ function jobFull(alarm) {
     const cfg = await settings();
     if (cfg.enabled && cfg.fullEnabled) {
       const id = alarm.name.slice(FULL_PREFIX.length);
-      const acc = findAccount(await registry(), id);
+      let acc;
+      try {
+        acc = findAccount(await registry(), id);
+      }
+      catch (e) {
+        // an unreadable registry is not an empty one: retry at the
+        // failure floor instead of dropping the cadence's alarm as stale
+        dlog('scheduler', '[scheduler] full: registry read failed —',
+          e?.message || e, '— re-arming', id, 'to retry');
+        await armFull(id, RETRY_S * 1000, 'full retry ' + id)
+          .catch(() => {});
+        return;
+      }
       if (!acc) {
         dlog('scheduler', '[scheduler] full: no registry account for', id,
           '— alarm dropped');
@@ -709,7 +752,14 @@ function syncBadgeDirs(cause) {
     }
     const registryAccounts = await registry();
     const jobs = [];
-    const needed = await getNeeded().catch(() => ({}));
+    const needed = await getNeeded().catch(e => {
+      // an unreadable dirty store is not an empty one: degrade to
+      // folder-mode-only jobs (query mode needs the marks) — logged
+      dlog('scheduler', '[scheduler]', cause,
+        ': dirty store read failed — query-mode badge jobs skipped:',
+        e?.message || e);
+      return {};
+    });
     for (const acc of registryAccounts) {
       if (storage['email.badge.' + acc.id] === false) {
         continue;   // per-account opt-out, the same truth buildJob reads
@@ -769,11 +819,11 @@ function syncBadgeDirs(cause) {
           ...(prefs ? {prefs} : {}),
           ...(ignores.length ? {ignores} : {})
         });
+        // no scheduler-side clear after the ack: the engine's acceptance
+        // broadcast is the one clear path (see jobDirty) — a second wipe
+        // here would erase marks re-stamped after acceptance
         if (res.started !== false) {
           accepted++;
-          await clearDirs(accountKeys(acc), dirs)
-            .catch(e => dlog('scheduler', '[scheduler]', cause,
-              ': dir clear failed —', e?.message || e));
         }
       }
       catch (e) {
@@ -802,7 +852,6 @@ function syncBadgeDirs(cause) {
 const booting = (async () => {
   try {
     const cfg = await settings();
-    const accounts = await registry();
     let existing = (await chrome.alarms.getAll()
       .catch(() => []))
       .filter(a => isOurs(a.name));
@@ -817,6 +866,11 @@ const booting = (async () => {
       }
       return;
     }
+    // a failed read THROWS and aborts the reconcile before any alarm is
+    // touched — an empty answer would drop every armed alarm as stale
+    // (the disabled-switch clear above needs no registry, so it stays
+    // reachable even while the registry read is failing)
+    const accounts = await registry();
     // a disabled kind clears its whole alarm set (the fire handlers apply
     // the same switch mid-flight, so toggles never need a worker restart)
     let droppedDisabled = 0;
@@ -873,8 +927,20 @@ const booting = (async () => {
       if (cfg.dirtyEnabled &&
           !existing.some(a => a.name === dirtyName ||
                              a.name === dirtySlug)) {
-        const marks = await dirtyDirs(acc.id, acc.slug);
-        if (marks && Object.keys(marks).length) {
+        let marks = null;
+        let unreadable = false;
+        try {
+          marks = await dirtyDirs(acc.id, acc.slug);
+        }
+        catch (e) {
+          // an unreadable dirty store is not an empty one: arm anyway —
+          // the fire re-reads the store (and re-arms if it fails again),
+          // a truly empty store just no-ops on fire
+          unreadable = true;
+          dlog('scheduler', '[scheduler] boot: dirty store read failed:',
+            e?.message || e);
+        }
+        if (unreadable || (marks && Object.keys(marks).length)) {
           await armDirty(acc.slug, cfg.delayMs, 'boot dirty ' + acc.slug)
             .catch(() => {});
         }

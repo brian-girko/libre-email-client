@@ -52,8 +52,9 @@
 // to the engine — a service worker never hears its own runtime messages,
 // but the engine's 'sync-request-accepted' broadcast reaches this module
 // from the offscreen document, so scheduled jobs clear through the same
-// acceptance path. The scheduler's own clearDirs()/clearAccount() calls
-// (fired right after its ack) stay as an idempotent second wipe.
+// acceptance path — the ONE clear path they get: the scheduler makes no
+// second wipe of its own (a clear fired after its ack would erase marks
+// re-stamped by edits submitted after the job was accepted).
 //
 // Records live in chrome.storage.session under one key as
 // {[accountId]: {[dirName]: timestamp}}: browser-session truth that dies
@@ -64,9 +65,13 @@
 // The engine's 'sync-pending-dirs' report follows the same convention
 // (its payload carries both spellings; the slug is recorded, matching
 // the client-edit keying). Writes go through a promise chain so a report
-// racing a clear cannot interleave read-modify-writes. Note the offscreen
-// document has no chrome.storage at all — it can never report edits; its
-// sync-pending-dirs messages reach the worker like any other broadcast.
+// racing a clear cannot interleave read-modify-writes — and a FAILED read
+// never reaches a write at all: a read error thrown out of the update
+// body leaves the stored marks alone (a failed read answered as {} once
+// let the next mark-write erase every other account's record). Note the
+// offscreen document has no chrome.storage at all — it can never report
+// edits; its sync-pending-dirs messages reach the worker like any other
+// broadcast.
 
 'use strict';
 
@@ -81,14 +86,13 @@ function update(fn) {
   return run;
 }
 
+/** the whole store — a FAILED read THROWS: the callers' update bodies
+ *  abort at the read, never writing a store they could not see (a failed
+ *  read answered as {} would make the next mark-write replace every
+ *  account's record with just the new marks) */
 async function readStore() {
-  try {
-    const res = await chrome.storage.session.get(KEY);
-    return res?.[KEY] || {};
-  }
-  catch {
-    return {};
-  }
+  const res = await chrome.storage.session.get(KEY);
+  return res?.[KEY] || {};
 }
 
 async function writeStore(store) {
@@ -293,76 +297,10 @@ function clearAll() {
   return update(() => writeStore({}));
 }
 
-/** wipe one account's records */
-function clearAccount(accountId) {
-  return update(async () => {
-    if (!accountId) {
-      return;
-    }
-    const store = await readStore();
-    if (accountId in store) {
-      delete store[accountId];
-      await writeStore(store);
-    }
-  });
-}
-
 /** read-only report: {[accountId]: {dir: timestamp}} — or one account's */
 async function getNeeded(accountId = null) {
   const store = await readStore();
   return accountId ? (store[accountId] || {}) : store;
 }
 
-/**
- * Drop specific dirs from one account's record — the scheduler's own
- * enqueue clear: its jobs reach the engine without a 'sync-request'
- * passing through, so nothing here eavesdrops for them.
- * @param {string|Array<string>} keys every spelling the account may be
- *   stored under (a registry account carries both its id and slug)
- * @param {string[]} dirs the dirs the submitted job will resync
- * @returns {Promise<{keys: string[], dirs: string[]}|null>} what was
- *   cleared, or null when nothing on record matched. Marks that landed
- *   after the job was built keep their stamps (only listed dirs go).
- */
-function clearDirs(keys, dirs) {
-  const keyList = (Array.isArray(keys) ? keys : [keys])
-    .filter(key => typeof key === 'string' && key);
-  const dirList = (Array.isArray(dirs) ? dirs : [])
-    .filter(dir => typeof dir === 'string' && dir);
-  if (!keyList.length || !dirList.length) {
-    return Promise.resolve(null);
-  }
-  return update(async () => {
-    const store = await readStore();
-    const before = JSON.stringify(store);
-    const hitKeys = [];
-    const hitDirs = [];
-    for (const key of keyList) {
-      const account = store[key];
-      if (!account) {
-        continue;
-      }
-      const gone = dirList.filter(dir => dir in account);
-      if (!gone.length) {
-        continue;
-      }
-      for (const dir of gone) {
-        delete account[dir];
-        if (!hitDirs.includes(dir)) {
-          hitDirs.push(dir);
-        }
-      }
-      hitKeys.push(key);
-      if (!Object.keys(account).length) {
-        delete store[key];
-      }
-    }
-    if (JSON.stringify(store) === before) {
-      return null;
-    }
-    await writeStore(store);
-    return {keys: hitKeys, dirs: hitDirs};
-  });
-}
-
-export {clearAll, clearAccount, clearDirs, getNeeded};
+export {clearAll, getNeeded};
