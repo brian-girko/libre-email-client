@@ -227,4 +227,117 @@ for (const [label, drive, send] of [
   assert.equal(factory.api.calls.readFile, 2, 'replay-once only');
 }
 
+// ---- rebuilds preserve the selected folder (openDir is re-sent) ------------
+{
+  const factory = mockApi({readFile: [plainErr()]});
+  const client = createClient(settings, {createMailApi: factory});
+  await client.readDir('INBOX');
+  const openDirsAfterSelect = factory.api.calls.openDir;
+  const mail = await client.readMail(42);
+  assert.equal(mail.uid, 42, 'the read resolved after the retry');
+  assert.equal(factory.api.calls.openDir, openDirsAfterSelect + 1,
+    'the rebuilt stack re-SELECTed the remembered folder before the retry');
+  assert.equal(client.currentDir(), 'INBOX',
+    'the facade still reports the selected folder after the rebuild');
+  assert.equal(factory.api.calls.readFile, 2, 'the retry happened');
+}
+
+// ---- readMails: the batched core export rides ONE UID FETCH ----------------
+{
+  const factory = mockApi({});
+  factory.api.readFiles = async uids => uids.map(uid => ({
+    uid, raw: new Uint8Array([uid])
+  }));
+  const client = createClient(settings, {createMailApi: factory});
+  await client.readDir('INBOX');
+  const mails = await client.readMails([7, '42', 7, 'x', NaN, 3]);
+  assert.deepEqual(mails.map(m => m.uid), [7, 42, 3],
+    'results come back in input order, validated (finite, deduped)');
+  assert.equal(factory.api.calls.readFile ?? 0, 0,
+    'no per-message fetch ran when the batched export exists');
+}
+
+// ---- readMails: older cores fall back to lanes -----------------------------
+{
+  const factory = mockApi({});
+  const client = createClient(settings, {createMailApi: factory});
+  await client.readDir('INBOX');
+  const mails = await client.readMails([1, 2, 3]);
+  assert.deepEqual(mails.map(m => m.uid), [1, 2, 3],
+    'the lane fallback returns every requested uid in input order');
+}
+
+// ---- readMails: a partial failure is never silently returned ---------------
+{
+  // per-uid determinism: a shared script queue would be racy across lanes
+  let attempts = 0;
+  const factory = async () => ({
+    async connect() {},
+    async close() {},
+    async openDir() {
+      return {exists: 1, uidvalidity: 11, uidnext: 100};
+    },
+    async readFile(uid) {
+      if (Number(uid) === 1 && attempts++ < 2) {
+        throw plainErr();   // readMail's rebuild-once retry is spent
+      }
+      return new Uint8Array([Number(uid)]);
+    }
+  });
+  const client = createClient(settings, {createMailApi: factory});
+  await client.readDir('INBOX');
+  await assert.rejects(() => client.readMails([1, 2, 3]),
+    e => /connection reset/.test(e.message),
+    'the first per-message failure throws after the lanes settle');
+}
+
+// ---- concurrent callers share one boot (no parallel dials) -----------------
+{
+  const factory = mockApi({});
+  const client = createClient(settings, {createMailApi: factory});
+  const [a, b] = await Promise.all([
+    client.readDir('INBOX'), client.readDir('INBOX')
+  ]);
+  assert.equal(factory.api.calls.connect, 1,
+    'both callers joined the same boot promise');
+  assert.equal(a.folder, 'INBOX');
+  assert.equal(b.folder, 'INBOX');
+}
+
+// ---- an abandoned (ceiling-timed-out) boot is torn down --------------------
+{
+  process.env.SYNC_CMD_TIMEOUT_MS = '80';
+  try {
+    // the dial itself never resolves — every boot wedges and the ceiling fires
+    let dials = 0;
+    let closes = 0;
+    const factory = async () => ({
+      async connect() {
+        dials++;
+        return new Promise(() => {});
+      },
+      async close() {
+        closes++;
+      },
+      async openDir() {
+        return {exists: 1, uidvalidity: 11, uidnext: 100};
+      },
+      async readFile() {
+        return new Uint8Array([1]);
+      }
+    });
+    const client = createClient(settings, {createMailApi: factory});
+    await assert.rejects(() => client.connect(),
+      e => /timed out/i.test(e.message),
+      'the boot ceiling surfaces as a plain failure');
+    assert.equal(dials, 2,
+      'the boot was retried exactly once');
+    assert.ok(closes >= 2,
+      'every abandoned stack was closed, not leaked');
+  }
+  finally {
+    delete process.env.SYNC_CMD_TIMEOUT_MS;
+  }
+}
+
 console.log('client.test.mjs: all retry-contract assertions passed');

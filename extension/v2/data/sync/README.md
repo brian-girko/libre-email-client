@@ -547,17 +547,19 @@ a new generation), and if no port has (re)connected within
 `DECISIONS.gateGraceMs` the effective default (stored preference first,
 `DECISIONS` fallback) answers on the user's behalf.
 
-**Batched pulls & dir priority:** message fetches run through a bounded
-worker pool (`mail.readMails(uids, {concurrency})` in offscreen/
-client.mjs) — `pullBatch` concurrent lanes of `readMail()`, so network
-latency overlaps instead of a serial round-trip per message; chunk retries
-fall back per message. Surveys, mining, and applies prioritize `INBOX`, then
+**Batched pulls & dir priority:** message fetches ride one batched UID
+FETCH per chunk (`mail.readMails(uids, {concurrency})` in offscreen/
+client.mjs → the core's `fetch_messages` export) — a whole uid set in a
+single round trip instead of `pullBatch` FIFO-serialized single fetches;
+cores predating the batched export fall back to the per-message lanes,
+and chunk failures fall back per message. Surveys, mining, and applies
+prioritize `INBOX`, then
 walk folders by ascending `server.size`. Each folder gets one
 `DECISIONS.pullQuantum` batch (default 10) before the next folder gets a
 turn. This is a fairness quantum, not a cap: large folders are fetched in
 full during the same sync run. The default quantum can be changed in
 `DECISIONS.pullQuantum` (or with `SYNC_PULL_QUANTUM`); `pullBatch` remains the
-within-quantum concurrency setting. Cross-folder move detection is mined only
+within-chunk size setting. Cross-folder move detection is mined only
 when a previously-synced message disappeared from a folder, and uses larger
 raw batches controlled by `DECISIONS.miningBatch` (default 100, or
 `SYNC_MINING_BATCH`) — but only for fresh uids without an ENVELOPE

@@ -36,7 +36,38 @@ function cardFor(dir, uid) {
     (node.folder ?? null) === (dir ?? null) && Number(node.uid) === Number(uid)) ?? null;
 }
 
-function add(accountId, dir, uid) {
+// Account-wide card settings, memoized per opened batch: a broad "open
+// all" used to issue two chrome.storage reads PER CARD up front.
+let prefsCache = null;   // {accountId, displayMode, fontScale}
+
+async function batchPrefs(accountId) {
+  if (prefsCache?.accountId === accountId) {
+    return prefsCache;
+  }
+  const [display, scale] = await Promise.all([displayMode(accountId), fontScale()]);
+  prefsCache = {accountId, displayMode: display, fontScale: scale};
+  return prefsCache;
+}
+
+// Body reads are capped: one FETCH per card all fired at once used to pin
+// every opened message's bytes in memory at the same time (and one slow
+// read held the whole batch back).
+const READ_LANES = 3;
+let readsActive = 0;
+const readsQueue = [];
+
+function pumpReads() {
+  while (readsActive < READ_LANES && readsQueue.length) {
+    const job = readsQueue.shift();
+    readsActive++;
+    job().catch(() => {}).finally(() => {
+      readsActive--;
+      pumpReads();
+    });
+  }
+}
+
+function add(accountId, dir, uid, {skipPrefs = false} = {}) {
   if (cardFor(dir, uid)) {
     return;
   }
@@ -45,12 +76,22 @@ function add(accountId, dir, uid) {
   card.folder = dir ?? null;
   card.color = list.starColor(dir, uid);
   el.append(card);
-  (async () => {
-    try {
-      card.displayMode = await displayMode(accountId);
-      card.fontScale = await fontScale();
+  if (!skipPrefs) {
+    // single-card path: resolve the account-wide settings and apply
+    (async () => {
+      try {
+        const p = await batchPrefs(accountId);
+        card.displayMode = p.displayMode;
+        card.fontScale = p.fontScale;
+      }
+      catch {}
+    })();
+  }
+  const load = async () => {
+    // cleared before its lane ran — nobody is going to display the bytes
+    if (!card.isConnected) {
+      return;
     }
-    catch {}
     try {
       const api = await getMailApi(accountId);
       const raw = await api.readFile(uid, dir);
@@ -65,7 +106,9 @@ function add(accountId, dir, uid) {
       }
       card.fail(e?.message || String(e));
     }
-  })();
+  };
+  readsQueue.push(load);
+  pumpReads();
 }
 
 function remove(dir, uid) {
@@ -80,13 +123,31 @@ function clear() {
 
 function showAll(accountId, targets) {
   clear();
+  prefsCache = null;   // one fresh settings read per opened batch, not per card
   // one {dir, uids} group per folder the previewed rows came from
+  const flat = [];
   for (const {dir, uids} of Array.isArray(targets) ? targets : []) {
     for (const uid of uids ?? []) {
       if (uid != null) {
-        add(accountId, dir, uid);
+        flat.push({dir, uid});
       }
     }
+  }
+  const skipPrefs = flat.length > 1;
+  for (const {dir, uid} of flat) {
+    add(accountId, dir, uid, {skipPrefs});
+  }
+  if (skipPrefs) {
+    // apply the batch's settings once, to every card it opened
+    batchPrefs(accountId).then(p => {
+      for (const {dir, uid} of flat) {
+        const card = cardFor(dir, uid);
+        if (card) {
+          card.displayMode = p.displayMode;
+          card.fontScale = p.fontScale;
+        }
+      }
+    }).catch(() => {});
   }
 }
 

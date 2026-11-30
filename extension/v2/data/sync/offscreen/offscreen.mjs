@@ -1103,11 +1103,31 @@ async function runPostSyncFilters(job, store, account, uids, {dirty = false, rou
  * strike by strike, so even an unresolvable state rides the full
  * cadence instead of the dirty delay). The report rides the regular
  * 'sync-pending-dirs' message.
+ *
+ * A DIR-scoped job (sync-dir / sync-dirs) restricts the scan to the dirs
+ * it touched plus the move-filter destinations its post-sync pass may
+ * have written into — the full-account listLocal sweep used to re-list
+ * every folder after every dir sync. Full-account jobs ('sync') keep
+ * the full scan: they pull into every folder, so nothing is
+ * known-touched.
  */
-async function reportPendingMoves(store, account) {
+async function reportPendingMoves(store, account, job = null) {
   try {
+    let scope = null;
+    if (job && (job.kind === 'sync-dir' || job.kind === 'sync-dirs')) {
+      const delim = typeof account?.delimiter === 'string' && account.delimiter
+        ? account.delimiter : '/';
+      const dests = (Array.isArray(job.filters) ? job.filters : [])
+        .filter(f => f && f.enabled !== false && f.action !== 'stop' &&
+          typeof f.folder === 'string' && f.folder)
+        .map(f => normalizeFolderPath(f.folder, delim));
+      scope = new Set([...dirsOfJob(job), ...dests]);
+    }
     const dirs = [];
     for (const dir of await store.listFolders()) {
+      if (scope && !scope.has(dir)) {
+        continue;
+      }
       const listing = await store.listLocal(dir).catch(() => null);
       if (listing?.interlopers?.length) {
         dirs.push(dir);
@@ -1499,7 +1519,7 @@ async function withSession(job) {
     // dirs still hold pending moves are reported dirty now (dry runs
     // include the survey's honest view, discard wipes the whole account)
     if (store && job.kind !== 'discard') {
-      await reportPendingMoves(store, account);
+      await reportPendingMoves(store, account, job);
     }
     return {started: true};
   }
@@ -1520,7 +1540,7 @@ async function withSession(job) {
         engine?.landedInboxUids?.() ?? null,
         {dirty: true, routed: engine?.routedInboxUids?.() ?? null});
       if (store && job.kind !== 'discard') {
-        await reportPendingMoves(store, account);
+        await reportPendingMoves(store, account, job);
       }
     }
     catch (e2) {

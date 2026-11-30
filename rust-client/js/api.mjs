@@ -266,6 +266,11 @@ function decodeMimeWords(input) {    if (!input || input.indexOf('=?') === -1) r
  *   newest thread first).
  * @property {(uid: number) => Promise<Uint8Array>} readFile one FETCH per call,
  *   raw RFC822 bytes of a single message.
+ * @property {(uids: number[]) => Promise<Array<{uid: number, raw: Uint8Array}>>} readFiles
+ *   one batched UID FETCH for a whole uid set (raw RFC822 per row); uids
+ *   the server no longer holds are absent. Throws on cores without the
+ *   fetch_messages export (the facade feature-detects and falls back to
+ *   the per-message readFile path).
  * @property {(uids: number[], addFlags: string[], removeFlags: string[]) => Promise<void>} setFlags
  *   UID STORE on the selected dir; adds/removes IMAP flags (e.g. "\\Seen").
  * @property {(uids: number[], mailbox: string) => Promise<void>} moveTo UID MOVE
@@ -697,12 +702,47 @@ export async function createMailApi(cfg) {
             const t0 = Date.now();
             const uidNum = Number(uid);
             try {
-                const raw = await clientCall('fetch_message', uidNum);
+                const raw = await clientCall('fetch_message', [uidNum]);
                 const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
                 log(`readFile(${uid}) -> ${bytes.length} bytes (${Date.now() - t0}ms)`);
                 return bytes;
             } catch (e) {
                 log(`readFile(${uid}) FAILED after ${Date.now() - t0}ms: ${e.message}`);
+                throw e;
+            }
+        },
+
+        /**
+         * Batched raw fetch: ONE UID FETCH (BODY.PEEK[]) for a whole UID
+         * set — the sync facade's readMails bulk pull, instead of N
+         * FIFO-serialized single fetches. Each row is `{uid, raw}` (raw
+         * RFC822 bytes); uids the server no longer holds are simply absent
+         * (a UID FETCH never errors on a vanished uid). Cores without the
+         * fetch_messages export throw — the facade feature-detects this
+         * and falls back to the per-message path.
+         */
+        async readFiles(uids) {
+            assertConnected();
+            if (!selected) throw new Error('openDir() first');
+            if (typeof client.fetch_messages !== 'function') {
+                throw new Error('readFiles: mail core build does not support batched fetch (fetch_messages export missing)');
+            }
+            const set = [...new Set((Array.isArray(uids) ? uids : [])
+                .map(Number).filter(Number.isFinite))]
+                .sort((a, b) => a - b).join(',');
+            if (!set) return [];
+            const t0 = Date.now();
+            try {
+                const rows = await clientCall('fetch_messages', [set]);
+                const out = rows.map((m) => ({
+                    uid: Number(m.uid),
+                    raw: m.body instanceof Uint8Array ? m.body : new Uint8Array(m.body),
+                }));
+                const bytes = out.reduce((n, r) => n + r.raw.length, 0);
+                log(`readFiles(uid set ${set}) -> ${out.length} message(s), ${bytes} bytes (${Date.now() - t0}ms)`);
+                return out;
+            } catch (e) {
+                log(`readFiles(uid set ${set}) FAILED after ${Date.now() - t0}ms: ${e.message}`);
                 throw e;
             }
         },

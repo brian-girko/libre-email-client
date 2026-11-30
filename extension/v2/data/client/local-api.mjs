@@ -178,16 +178,23 @@ function isNotFound(e) {
   return e?.name === 'NotFoundError' || /could not be found/i.test(String(e?.message ?? e));
 }
 
-async function readMessage(store, accountId, folder, uid) {
+async function readMessage(store, accountId, folder, uid, entry = null) {
   const wanted = Number(uid);
   for (let attempt = 0; ; attempt++) {
     try {
-      const {rows} = await folderRows(store, accountId, folder);
-      const row = rows.find(r => r.uid === wanted);
-      if (!row) {
-        throw new Error('body not available locally: uid ' + uid);
+      // A caller holding the row (search) hands the entry in: no full
+      // folder re-list per message. The retry path still re-lists — a
+      // flag-rename race invalidated the entry's path, and only a fresh
+      // listing reflects where the file lives now.
+      let use = entry;
+      if (!use || attempt > 0) {
+        const {rows} = await folderRows(store, accountId, folder);
+        use = rows.find(r => r.uid === wanted)?.entry ?? null;
+        if (!use) {
+          throw new Error('body not available locally: uid ' + uid);
+        }
       }
-      return await store.readFile(row.entry);
+      return await store.readFile(use);
     }
     catch (e) {
       if (attempt >= READ_RETRIES - 1 || !isNotFound(e)) {
@@ -547,12 +554,21 @@ export function apiForStore(store, accountId) {
         allFolders = false,
         onPage = null,
         onProgress = null,   // header-indexing {done, total} per folder read
+        signal = null,       // AbortSignal — a superseded search is cancelled
       } = options ?? {};
-      return searchFolders(store, accountId, allFolders ? null : (dir ?? selected), query, onPage, onProgress);
+      return searchFolders(store, accountId, allFolders ? null : (dir ?? selected), query, onPage, onProgress, signal);
     },
 
-    async listDirCounts(onProgress) {
-      const dirs = await api.listDirs();
+    /**
+     * Unread/total sweep. `onlyDirs` (server folder names) restricts the
+     * scan to the folders a burst of fs-events actually touched — the
+     * full-account sweep is the caller's cold start / tree rebuild path.
+     */
+    async listDirCounts(onProgress, onlyDirs = null) {
+      const wanted = Array.isArray(onlyDirs) && onlyDirs.length
+        ? new Set(onlyDirs.map(String))
+        : null;
+      const dirs = (await api.listDirs()).filter(d => !wanted || wanted.has(d.name));
       const out = [];
       for (const d of dirs) {
         const {rows} = await folderRows(store, accountId, d.name);
@@ -903,11 +919,28 @@ async function removeFolderDir(store, folder) {
 
 // ---- folder-scoped local search ------------------------------------------------
 
-async function searchFolders(store, accountId, onlyDir, query, onPage, onProgress = null) {
+// A cancelled search throws this (DOMException-shaped, like fetch does);
+// the caller's token guard already discards everything stale.
+function searchAborted(signal) {
+  if (signal?.aborted) {
+    const e = new Error('search aborted');
+    e.name = 'AbortError';
+    throw e;
+  }
+}
+
+// Body-field resolution (read + full postal-mime parse per row) is the
+// heavy part of a text search: hand the UI thread a slice of it back
+// periodically so typing and scrolling stay live mid-scan.
+const SEARCH_YIELD_EVERY = 20;
+const yieldToUi = () => new Promise(resolve => setTimeout(resolve, 0));
+
+async function searchFolders(store, accountId, onlyDir, query, onPage, onProgress = null, signal = null) {
   const terms = parseQuery(query);
   if (!terms.length) {
     return [];
   }
+  searchAborted(signal);
   const dirs = onlyDir
     ? [onlyDir]
     : (await store.listFolders()).filter(n => upper(n) !== 'EXPORTS');
@@ -916,6 +949,7 @@ async function searchFolders(store, accountId, onlyDir, query, onPage, onProgres
   }
   const out = [];
   for (const folder of dirs) {
+    searchAborted(signal);
     const {rows} = await folderRows(store, accountId, folder);
     if (onPage) {
       try {
@@ -925,12 +959,18 @@ async function searchFolders(store, accountId, onlyDir, query, onPage, onProgres
     }
     // full-folder read (the index prunes against it); the first sweep of a
     // cold folder parses every header — progress rides onProgress
+    let sinceYield = 0;
     for (const row of await withMeta(rows, store, {prune: true, onProgress})) {
+      searchAborted(signal);
       if (row.flags.includes('\\Deleted')) {
         continue;
       }
       if (await matchMessage(row, terms, store, accountId)) {
         out.push(row);
+      }
+      if (++sinceYield >= SEARCH_YIELD_EVERY) {
+        sinceYield = 0;
+        await yieldToUi();
       }
     }
   }
@@ -1102,7 +1142,7 @@ async function bodyFields(store, accountId, row) {
   }
   const fields = {bodyText: '', to: ''};
   try {
-    const raw = await readMessage(store, accountId, row.folder, row.uid);
+    const raw = await readMessage(store, accountId, row.folder, row.uid, row.entry ?? null);
     const email = await postalMime().parse(raw);
     const parts = [];
     if (email.text) {

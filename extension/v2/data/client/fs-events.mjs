@@ -227,6 +227,9 @@ let ctx = () => ({});   // {account, dir, delimiter} getters, evaluated per even
 
 const timers = {};
 let pendingUids = new Set();
+// the folders whose counters a burst moved (classifyEvent computes them
+// per event; the burst fires ONE counts sweep over their union)
+const pendingCountDirs = new Set();
 
 function schedule(key, fn) {
   if (timers[key]) {
@@ -294,7 +297,10 @@ function route(msg) {
       schedule('mails', () => calls.mailsDelta?.());
     }
     else if (action.component === 'dir-view') {
-      schedule('counts', () => calls.dirCounts?.());
+      for (const name of action.dirs ?? []) {
+        pendingCountDirs.add(name);
+      }
+      schedule('counts', fireCounts);
     }
     else if (action.component === 'accounts-view') {
       // a root-level change of THIS account also re-reads the picker: the
@@ -311,6 +317,14 @@ function route(msg) {
       });
     }
   }
+}
+
+// The burst's trailing edge: hand the sweep the UNION of the folders the
+// burst touched (the first event's dirs alone would miss the rest).
+function fireCounts() {
+  const dirs = [...pendingCountDirs];
+  pendingCountDirs.clear();
+  calls.dirCounts?.(dirs.length ? dirs : null);
 }
 
 /**

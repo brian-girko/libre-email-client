@@ -13,6 +13,16 @@ let el = null;
 let accountId = null;
 let dirName = null;
 let loadToken = 0;
+// AbortController of the local search currently scanning the maildir. A
+// newer view action (another search, a folder load, a background sync)
+// supersedes it: cancel the scan instead of letting it keep burning disk
+// reads and postal-mime parses in the background.
+let searchAbort = null;
+
+function stopSupersededSearch() {
+  searchAbort?.abort();
+  searchAbort = null;
+}
 let page = 0;
 let pageSize = 50;
 let totalPages = 1;
@@ -126,6 +136,13 @@ function queuePurge(id, folder, uids, label, warned = false, force = false) {
 // native host into the configured directory (the sandbox picks
 // collision-free names). Row-level failures are tagged onto their rows;
 // `finalize` decides what happens to the originals once the writes land.
+// The selection is processed in bounded count/byte chunks: reading AND
+// base64-encoding the whole selection into one IPC message pinned every
+// byte in memory at once and sent one oversized postMessage — each batch
+// here is released before the next is read.
+const SAVE_CHUNK_MESSAGES = 8;
+const SAVE_CHUNK_BYTES = 8 * 1024 * 1024;
+
 function queueNativeSave(id, sourceFolder, dir, uids, finalize) {
   const candidates = uids.map(Number).filter(uid => !uidBusy(id, uid));
   if (!candidates.length) {
@@ -138,20 +155,28 @@ function queueNativeSave(id, sourceFolder, dir, uids, finalize) {
     doneLabel: 'Saved ' + messageCountLabel(candidates.length) + ' to disk',
     uids: candidates,
     run: async api => {
-      const files = [];
-      for (const uid of candidates) {
-        files.push({uid, dir, name: uid + '.eml', data: await api.readFile(uid, sourceFolder)});
-      }
-      const {results} = await writeFiles(files);
       const savedUids = [];
-      results.forEach((result, i) => {
-        if (result?.ok) {
-          savedUids.push(files[i].uid);
+      for (let i = 0; i < candidates.length;) {
+        const batch = [];
+        let bytes = 0;
+        while (i < candidates.length && batch.length < SAVE_CHUNK_MESSAGES) {
+          const uid = candidates[i++];
+          batch.push({uid, dir, name: uid + '.eml', data: await api.readFile(uid, sourceFolder)});
+          bytes += batch[batch.length - 1].data.byteLength;
+          if (bytes >= SAVE_CHUNK_BYTES) {
+            break;
+          }
         }
-        else {
-          el.markRowError(sourceFolder, [files[i].uid], result?.error || 'write failed');
-        }
-      });
+        const {results} = await writeFiles(batch);
+        results.forEach((result, j) => {
+          if (result?.ok) {
+            savedUids.push(batch[j].uid);
+          }
+          else {
+            el.markRowError(sourceFolder, [batch[j].uid], result?.error || 'write failed');
+          }
+        });
+      }
       if (savedUids.length && finalize) {
         await finalize(savedUids, api);
       }
@@ -398,14 +423,10 @@ function orderedRows() {
 // last page); only its contents move with the new order.
 function render({sync = false, anchor = null} = {}) {
   const rows = orderedRows();
-  if (search) {
-    // search results show unpaginated
-    lastRows = rows;
-    el.build(rows);
-    el.setPager(null);
-    listReady = true;
-    return;
-  }
+  // Order first, paginate second — folders AND search results alike: a
+  // broad search used to build one DOM node per result, which froze the
+  // page on big result sets. The pager now slices search results too
+  // (gotoPage re-renders from memory — no re-query, no re-order).
   const total = rows.length;
   totalPages = Math.max(1, Math.ceil(total / pageSize));
   // anchor: after a background reconcile, deeper pages stay pinned to the
@@ -449,6 +470,7 @@ function rerender() {
 // the folder from the disk truth (no caching anywhere).
 async function load(id, name, {refresh = false} = {}) {
   const token = ++loadToken;
+  stopSupersededSearch();
   const folderChanged = id !== accountId || name !== dirName;
   if (folderChanged) {
     page = 0;
@@ -534,6 +556,7 @@ async function sync(id, name) {
     return;
   }
   const token = ++loadToken;
+  stopSupersededSearch();
   try {
     const api = await getMailApi(id);
     if (token !== loadToken) {
@@ -582,8 +605,12 @@ function syncCurrent() {
 // place of the folder list. scope 'all' searches every folder of the account.
 async function runSearch(id, name, query, scope) {
   const token = ++loadToken;
+  stopSupersededSearch();
+  const controller = new AbortController();
+  searchAbort = controller;
   accountId = id;
   dirName = name;
+  page = 0;   // a new query starts on its first page
   el.loading();
   try {
     const api = await getMailApi(id);
@@ -602,6 +629,7 @@ async function runSearch(id, name, query, scope) {
       // an all-folders search hydrates every folder (first run indexes the
       // whole account) — same progress dialog as the folder load
       results = await api.search({dir: name, query, allFolders: all,
+        signal: controller.signal,
         onProgress: p => {
           if (token === loadToken) {
             el.progress(p);
@@ -616,6 +644,7 @@ async function runSearch(id, name, query, scope) {
     if (token !== loadToken) {
       return;
     }
+    searchAbort = null;   // completed — nothing left to cancel
     search = {query, scope};
     await applyViewPrefs();
     lastThreads = results;

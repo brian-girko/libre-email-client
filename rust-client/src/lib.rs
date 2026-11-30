@@ -473,6 +473,40 @@ impl MailClient {
         Ok(out)
     }
 
+    /// Fetch full messages (raw RFC822) for a UID set in ONE round trip —
+    /// the sync engine's bulk pulls (the facade's readMails). Each row is
+    /// `{uid: number, body: Uint8Array}`; UIDs the server no longer holds
+    /// are simply absent from the result (a UID FETCH never errors on a
+    /// vanished UID — the caller's per-op accounting treats a missing uid
+    /// as a failed pull, exactly like the per-message path).
+    pub async fn fetch_messages(&mut self, uid_set: &str) -> Result<JsValue, JsValue> {
+        let s = self.session_mut()?;
+        let stream = s
+            .uid_fetch(uid_set, "(UID BODY.PEEK[])")
+            .await
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        use futures::StreamExt;
+        use js_sys::{Array, Object, Reflect};
+        let mut stream = stream;
+        let out = Array::new();
+        while let Some(f) = stream.next().await {
+            let f = f.map_err(|e| JsValue::from_str(&e.to_string()))?;
+            // A row without UID is unusable (the facade keys everything by
+            // uid); skip it rather than emit a uid-0 garbage entry.
+            let uid = match f.uid {
+                Some(u) if u != 0 => u,
+                _ => continue,
+            };
+            if let Some(body) = f.body() {
+                let row = Object::new();
+                Reflect::set(&row, &"uid".into(), &JsValue::from(uid))?;
+                Reflect::set(&row, &"body".into(), &Uint8Array::from(body))?;
+                out.push(&row);
+            }
+        }
+        Ok(out.into())
+    }
+
     /// Fetch one full message (raw RFC822) by UID.
     pub async fn fetch_message(&mut self, uid: u32) -> Result<Uint8Array, JsValue> {
         let s = self.session_mut()?;

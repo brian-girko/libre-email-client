@@ -85,6 +85,22 @@ export class MailClient {
         return ret;
     }
     /**
+     * Fetch full messages (raw RFC822) for a UID set in ONE round trip —
+     * the sync engine's bulk pulls (the facade's readMails). Each row is
+     * `{uid: number, body: Uint8Array}`; UIDs the server no longer holds
+     * are simply absent from the result (a UID FETCH never errors on a
+     * vanished UID — the caller's per-op accounting treats a missing uid
+     * as a failed pull, exactly like the per-message path).
+     * @param {string} uid_set
+     * @returns {Promise<any>}
+     */
+    fetch_messages(uid_set) {
+        const ptr0 = passStringToWasm0(uid_set, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.mailclient_fetch_messages(this.__wbg_ptr, ptr0, len0);
+        return ret;
+    }
+    /**
      * Fetch UID+FLAGS+ENVELOPE+SIZE for a UID set (e.g. "1:500" or "3,7,9").
      * Each row carries `messageId` (the ENVELOPE message-id, trimmed) so
      * callers can identity-match messages without a raw download.
@@ -471,6 +487,10 @@ function __wbg_get_imports() {
         __wbg_prototypesetcall_ae9f5e7459250748: function(arg0, arg1, arg2) {
             Uint8Array.prototype.set.call(getArrayU8FromWasm0(arg0, arg1), arg2);
         },
+        __wbg_push_bfdf956ba476f65b: function(arg0, arg1) {
+            const ret = arg0.push(arg1);
+            return ret;
+        },
         __wbg_queueMicrotask_85c90f6987555d65: function(arg0) {
             const ret = arg0.queueMicrotask;
             return ret;
@@ -499,6 +519,10 @@ function __wbg_get_imports() {
         __wbg_set_6be42768c690e380: function(arg0, arg1, arg2) {
             arg0[arg1] = arg2;
         },
+        __wbg_set_a377297433dfea63: function() { return handleError(function (arg0, arg1, arg2) {
+            const ret = Reflect.set(arg0, arg1, arg2);
+            return ret;
+        }, arguments); },
         __wbg_stack_3b0d974bbf31e44f: function(arg0, arg1) {
             const ret = arg1.stack;
             const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
@@ -535,12 +559,12 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1077, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1084, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_d22b97b4f8a08152___convert__closures_____invoke___wasm_bindgen_d22b97b4f8a08152___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_d22b97b4f8a08152___JsError___true_);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 416, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 423, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_d22b97b4f8a08152___convert__closures_____invoke_______true_);
             return ret;
         },

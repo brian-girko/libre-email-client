@@ -156,6 +156,16 @@ function evaluate() {
 // ---------------------------------------------------------------- dispatch
 
 chrome.runtime.onMessage.addListener((msg, _sender, respond) => {
+  // a worker incarnation that did not create this document (a service-
+  // worker restart while the doc lived) re-handshakes: this broadcast is
+  // the only way it can learn the boot generation its 'offscreen-close'
+  // checks against. Not module-routed — nothing here loads a module.
+  if (msg?.type === 'offscreen-ping') {
+    chrome.runtime.sendMessage({type: 'offscreen-ready', gen: BOOT_GEN})
+      .catch(() => {});
+    respond({ok: true});
+    return false;
+  }
   const route = byType.get(msg?.type);
   if (!route) {
     return false;   // not ours: sync-log/js broadcasts, dirty reports, …
@@ -200,10 +210,13 @@ chrome.runtime.onConnect.addListener(port => {
   });
 });
 
-// one handshake for the whole document; the worker resolves acquire() on it
+// one handshake for the whole document; the worker resolves acquire() on it.
+// The generation is THE document's boot stamp (BOOT_GEN above) — the same
+// value every 'offscreen-close' carries, so the worker's activeGen() check
+// and this handshake can never disagree about which document is live.
 chrome.runtime.sendMessage({
   type: 'offscreen-ready',
-  gen: Date.now()
+  gen: BOOT_GEN
 }).catch(() => {});
 
 // a module can honestly say it is idle from the very start (a module that

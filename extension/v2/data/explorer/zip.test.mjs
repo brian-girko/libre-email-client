@@ -205,4 +205,21 @@ else {
   console.log('skip unzip -t (no unzip binary)');
 }
 
+// ---- preflight: an archive that cannot exist fails before any read ---------
+
+// 65536 file entries breach the classic-zip ceiling (dirs + files > 65535)
+const manyFiles = Array.from({length: 65536}, (_, i) =>
+  file('m' + i, 'x'));
+const crowded = fakeFs([dir('INBOX', [dir('cur', manyFiles), dir('new', []), dir('tmp', [])])]);
+await assert.rejects(() => zipMaildir(crowded, 'INBOX', 'INBOX'),
+  e => /too many for a classic zip/.test(e.message),
+  'the entry-count preflight fires before the walk reads anything');
+console.log('ok entry-count preflight');
+
+// maxBytes: a caller-set cap aborts before a single byte is packed
+await assert.rejects(() => zipMaildir(fs, 'INBOX', 'INBOX', {maxBytes: 4}),
+  e => /over the 4 byte cap/.test(e.message),
+  'the byte-cap preflight fires before any read');
+console.log('ok byte-cap preflight');
+
 console.log('zip.test.mjs: all assertions passed');

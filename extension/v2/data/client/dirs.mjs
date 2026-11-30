@@ -141,7 +141,7 @@ function replayCounts(id) {
   }
 }
 
-async function countDirs(api, id, token) {
+async function countDirs(api, id, token, onlyDirs = null) {
   try {
     // Consume the returned array even when the progress callback fired: a
     // callback drop must never leave the tree blank until the next sweep.
@@ -150,7 +150,7 @@ async function countDirs(api, id, token) {
         return;
       }
       deliverCount(id, {name, unread, total});
-    });
+    }, onlyDirs);
     if (token !== loadToken || accountId !== id || !el || !el.isConnected) {
       return;
     }
@@ -484,25 +484,57 @@ async function refreshTree() {
 // {new,cur} of the current account). Re-runs the counter sweep alone — it
 // streams per-folder results and deliverCount reconciles only the folders
 // whose numbers actually moved; the tree rows never rebuild.
-async function refreshCounts() {
+//
+// `dirs` (server folder names) restricts the scan to the folders the burst
+// actually touched — a full-account re-list per fs burst used to run
+// overlapped with the previous one (the sweep is async; nothing gated it).
+// Single-flight + rerun-needed coalescing here: a request landing while a
+// sweep runs waits for it, unions what arrived, and runs ONE bounded
+// follow-up instead of stacking sweeps.
+const NO_RERUN = Symbol('no rerun pending');
+let sweepBusy = false;
+let sweepRerun = NO_RERUN;
+
+async function refreshCounts(dirs = null) {
   if (!accountId || !el?.isConnected) {
     return;
   }
+  if (sweepBusy) {
+    // null (full sweep) outranks a folder list; lists union
+    sweepRerun = dirs === null ? null
+      : sweepRerun === null ? null
+      : sweepRerun === NO_RERUN ? dirs
+      : [...new Set([...sweepRerun, ...dirs])];
+    return;
+  }
+  sweepBusy = true;
+  let failed = false;
   try {
     const api = await getMailApi(accountId);
     sweepRetries = 0;   // api resolution success = the wedge cannot recur
-    countDirs(api, accountId, loadToken);
+    await countDirs(api, accountId, loadToken, dirs);
   }
   catch (e) {
+    failed = true;
     // visible now: a poisoned memo used to replay this failure forever,
     // silently — "the next event retries" no longer holds when the api
     // await itself is what fails
     console.warn('[dirs] counts refresh failed:', e?.message || e);
     if (sweepRetries < RETRY_SWEEP_MAX) {
       sweepRetries++;
-      retrySweep(() => refreshCounts());
+      retrySweep(() => refreshCounts(dirs));
     }
     // else: give up quietly — the next fs-event retries with a fresh build
+  }
+  finally {
+    sweepBusy = false;
+    // a rerun is only scheduled off a SUCCESSFUL sweep: a failed one
+    // already armed its own retrySweep path
+    if (!failed && sweepRerun !== NO_RERUN) {
+      const next = sweepRerun;
+      sweepRerun = NO_RERUN;
+      refreshCounts(next);
+    }
   }
 }
 

@@ -157,21 +157,20 @@ export function createClient(settings, deps = {}) {
     });
     await ts.api.connect();
     say(`connect: OK (${base()})`);
+    // This boot raced a ceiling timeout (or a concurrent rebuild) and
+    // lost: nobody will ever call on the stack — close it right here
+    // instead of leaking the open WebSocket and the logged-in session.
+    if (ts.abandoned) {
+      await discard(ts);
+    }
   }
 
-  // Tears the whole stack down (MailApi first, then the sandbox bridge);
-  // only acts when ts is still the live stack. api.close() rides the close
-  // cap: after a wedge the wasm FIFO is jammed for good (a hung close
-  // would hold the session's finally forever), so the close is abandoned
-  // after 10 s — the bridge is ALWAYS detached either way.
-  async function bringDown(ts) {
-    if (pipe !== ts) {
-      return;
-    }
-    pipe = null;
-    selected = null;
-    status = null;
+  // Closes one stack's members unconditionally — no pipe-identity gating.
+  // Used by the boot-failure path (where the failed stack is never the
+  // live pipe by the time teardown runs) and by the late-abandoned boot.
+  async function discard(ts) {
     const {api, bridge} = ts;
+    ts.abandoned = true;
     if (api) {
       try {
         await withCeiling('close', api.close(), CLOSE_CAP);
@@ -188,6 +187,23 @@ export function createClient(settings, deps = {}) {
       }
       catch {}
     }
+    ts.api = null;
+    ts.bridge = null;
+  }
+
+  // Tears the whole stack down (MailApi first, then the sandbox bridge);
+  // only acts when ts is still the live stack. api.close() rides the close
+  // cap: after a wedge the wasm FIFO is jammed for good (a hung close
+  // would hold the session's finally forever), so the close is abandoned
+  // after 10 s — the bridge is ALWAYS detached either way.
+  async function bringDown(ts) {
+    if (pipe !== ts) {
+      return;
+    }
+    pipe = null;
+    selected = null;
+    status = null;
+    await discard(ts);
   }
 
   // Runs fn against the live MailApi. First failure on a healthy stack is
@@ -203,29 +219,62 @@ export function createClient(settings, deps = {}) {
   // calls get the rebuild-once retry.
   // The build (wasm session + login — the IMAP dial) and the call itself
   // both ride the call ceiling, so a dead network or a wedged stream
-  // settles instead of hanging the session.
+  // settles instead of hanging the session. The boot is ONE shared promise:
+  // concurrent callers (the readMails lanes) join it instead of each
+  // dialing the not-yet-built api or stacking up parallel dials.
   async function run(fn, {mutation = false} = {}) {
+    // The dir the caller relies on ("readDir(name) first"). A rebuild
+    // drops the core's SELECT state (api.close() resets it), so the retry
+    // re-selects this one first — captured before any failure can null
+    // the slot (bringDown resets it).
+    const keepDir = selected;
     for (let attempt = 0; ; attempt++) {
       if (!pipe) {
         if (shuttingDown) {
           throw new Error('client is shutting down');
         }
-        const ts = {bridge: null, api: null};
+        const ts = {bridge: null, api: null, ready: null};
+        ts.ready = withCeiling('connect', buildStack(ts));
+        ts.ready.catch(() => {});   // rejection is handled by every joiner below
         pipe = ts;
+      }
+      const ts = pipe;
+      // join an in-flight boot (ours or a concurrent caller's)
+      if (ts.ready) {
         try {
-          await withCeiling('connect', buildStack(ts));
+          await ts.ready;
         }
         catch (e) {
-          pipe = null;
+          // the boot failed (or its ceiling fired): the stack never served
+          // a command, so tearing it down and retrying is always safe —
+          // and it must actually happen: the abandoned dial holds an open
+          // WebSocket (and, once the late buildStack completes, a logged-in
+          // session) that only this path closes.
+          if (pipe === ts) {
+            pipe = null;
+            selected = null;
+            status = null;
+          }
+          await discard(ts).catch(() => {});
           fail('boot', e);
           if (attempt > 0) {
             throw e;
           }
           continue;
         }
+        ts.ready = null;   // settled — later callers go straight to the call
       }
-      const ts = pipe;
       try {
+        // After a rebuild the fresh core knows no dir: re-select the
+        // remembered one so the retried call cannot die with
+        // 'openDir() first'. SELECT is read-only — safe before a retrying
+        // mutation too, which by definition never dispatched. Failures
+        // here surface plainly (nothing was dispatched either way).
+        if (attempt > 0 && keepDir) {
+          const st = await withCeiling('call', ts.api.openDir(keepDir));
+          selected = keepDir;
+          status = st;
+        }
         return await withCeiling('call', fn(ts.api));
       }
       catch (e) {
@@ -369,29 +418,50 @@ export function createClient(settings, deps = {}) {
     },
 
     /**
-     * Batched pulls: several uids of the open dir through a bounded worker
-     * pool — `concurrency` lanes each stream readMail(uid) sequentially, so
-     * one message's network latency overlaps the next lane's fetch instead
-     * of a strictly serial round-trip-per-message. Results (and failures)
-     * come back in input order; each individual fetch keeps the normal
-     * rebuild-once retry of readMail(). Throws the first per-message error
-     * after all lanes settle — callers wanting partial results retry the
-     * survivors via readMail().
+     * Batched pulls: several uids of the open dir. When the wasm core
+     * provides the batched fetch export, the whole set rides ONE UID FETCH
+     * (BODY.PEEK[]) — a single round trip instead of N FIFO-serialized
+     * per-message fetches (the wasm MailClient is single-owned, so the old
+     * bounded worker pool was overlap in name only). Older cores fall back
+     * to `concurrency` lanes each streaming readMail(uid) sequentially.
+     * Results come back in input order; every requested uid is validated
+     * (finite numbers, deduped). Uids the server no longer holds are
+     * absent from the result (a UID FETCH never errors on them), and on
+     * the fallback path the FIRST per-message failure throws after all
+     * lanes settle — callers wanting partial results retry the survivors
+     * via readMail().
      * @param {number[]} uids
      * @param {{concurrency?: number}} [opts]
      * @returns {Promise<Array<{uid:number, folder:string, size:number, raw:Uint8Array}>>}
      */
     async readMails(uids, {concurrency = 8} = {}) {
-      const list = [...uids].map(Number).filter(Number.isFinite);
       if (!selected) {
         throw new Error('readDir(name) first');
       }
+      // validate every requested uid up front: finite numbers only,
+      // deduped (a repeated uid must not be fetched or reported twice)
+      const list = [...new Set([...(Array.isArray(uids) ? uids : [])]
+        .map(Number).filter(Number.isFinite))];
       if (!list.length) {
         return [];
       }
+      // one batched UID FETCH when the core provides it (it rides the
+      // normal call ceiling and the rebuild-once retry of run()); null =
+      // core predates the export — detected before any network round trip
+      const batched = await run(async api => (
+        typeof api.readFiles === 'function' ? api.readFiles(list) : null
+      ));
+      if (batched) {
+        const byUid = new Map(batched.map(r => [Number(r.uid), r.raw]));
+        return list.map(uid => {
+          const raw = byUid.get(uid);
+          return raw ? {uid, folder: selected, size: raw.length, raw} : null;
+        }).filter(Boolean);
+      }
+      // fallback: the bounded worker pool (older cores)
       const lanes = Math.max(1, Math.min(Math.floor(concurrency) || 1, list.length));
       const byUid = new Map();
-      let errs = null;
+      let firstErr = null;
       let cursor = 0;
       const worker = async () => {
         while (cursor < list.length) {
@@ -400,17 +470,19 @@ export function createClient(settings, deps = {}) {
             byUid.set(uid, await this.readMail(uid));
           }
           catch (e) {
-            errs ??= [];
-            errs.push(e);
+            firstErr ??= e;
           }
         }
       };
       await Promise.all(Array.from({length: lanes}, worker));
-      const out = list.map(uid => byUid.get(uid)).filter(Boolean);
-      if (!out.length && errs) {
-        throw errs[0];
+      // all-or-nothing on the fallback path: partial success used to be
+      // returned silently — the caller could not tell a missing uid from
+      // a fetched one. sync.mjs retries the survivors per-message on a
+      // rejection; matching this method's own documented contract.
+      if (firstErr) {
+        throw firstErr;
       }
-      return out;
+      return list.map(uid => byUid.get(uid));
     },
 
     /** APPEND of raw RFC822 bytes into one mailbox (local .eml uplink) */

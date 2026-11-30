@@ -70,6 +70,117 @@ async function deflateRaw(bytes) {
   }
 }
 
+// ------------------------------------------------------------------ hashing
+//
+// The CRC table-walk and the deflate run in a dedicated worker when one
+// can be spawned (extension pages: a same-origin worker file inside the
+// manifest's worker-src 'self'; node tests have no Worker global — the
+// identical math runs inline there). A broken spawn pins the fallback for
+// the session instead of retrying on every entry.
+
+const WORKER_PATH = 'zip-hash.worker.js';
+let hashWorker = null;
+let hashWorkerBroken = false;
+const hashJobs = new Map();   // request id -> {resolve, reject}
+let hashSeq = 0;
+
+function hashWorkerUrl() {
+  const url = new URL(WORKER_PATH, import.meta.url);
+  if (globalThis.chrome?.runtime?.getURL) {
+    // extension pages must spawn workers from the extension origin itself
+    return chrome.runtime.getURL(url.pathname.replace(/^\//, ''));
+  }
+  return url.href;
+}
+
+function getHashWorker() {
+  if (hashWorkerBroken || typeof Worker !== 'function') {
+    return null;
+  }
+  if (hashWorker) {
+    return hashWorker;
+  }
+  try {
+    const w = new Worker(hashWorkerUrl());
+    w.onmessage = e => {
+      const job = hashJobs.get(e.data?.id);
+      if (!job) {
+        return;
+      }
+      hashJobs.delete(e.data.id);
+      job.resolve(e.data);
+    };
+    w.onerror = () => {
+      // script load failure (CSP, wrong path): drain the pending jobs and
+      // pin the inline fallback — the archive still gets built
+      for (const job of hashJobs.values()) {
+        job.reject(new Error('zip: hash worker failed'));
+      }
+      hashJobs.clear();
+      hashWorkerBroken = true;
+      try {
+        w.terminate();
+      }
+      catch {}
+      hashWorker = null;
+    };
+    hashWorker = w;
+    return w;
+  }
+  catch {
+    hashWorkerBroken = true;
+    return null;
+  }
+}
+
+function packOffThread(bytes, compress) {
+  const w = getHashWorker();
+  if (!w) {
+    return Promise.reject(new Error('zip: no hash worker'));
+  }
+  const id = ++hashSeq;
+  return new Promise((resolve, reject) => {
+    hashJobs.set(id, {resolve, reject});
+    try {
+      // structured clone copies the bytes — the main thread keeps its own
+      // for the archive part
+      w.postMessage({id, bytes, compress});
+    }
+    catch (e) {
+      hashJobs.delete(id);
+      hashWorkerBroken = true;
+      reject(e);
+    }
+  });
+}
+
+/**
+ * crc-32 + optional deflate for one entry — in the hash worker when one
+ * is available, inline otherwise.
+ * @returns {Promise<{crc: number, method: 0|8, payload: Uint8Array|null}>}
+ *   payload null means "keep the caller's bytes" (STORED entry).
+ */
+async function packEntry(bytes, compress) {
+  try {
+    const out = await packOffThread(bytes, compress);
+    return {
+      crc: out.crc,
+      method: out.method === 8 && out.payload ? 8 : 0,
+      payload: out.method === 8 && out.payload ? out.payload : null
+    };
+  }
+  catch {
+    const crc = crc32(bytes);
+    if (compress && bytes.length) {
+      const deflated = await deflateRaw(bytes);
+      if (deflated && deflated.length < bytes.length) {
+        return {crc, method: 8, payload: deflated};
+      }
+    }
+    return {crc, method: 0, payload: null};
+  }
+}
+
 // ------------------------------------------------------------------ names
 
 /**
@@ -138,19 +249,11 @@ export class ZipBuilder {
    */
   async addFile(name, data, {lastModified, compress = true} = {}) {
     const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-    let method = 0;
-    let payload = bytes;
-    if (compress && bytes.length) {
-      const deflated = await deflateRaw(bytes);
-      if (deflated && deflated.length < bytes.length) {
-        method = 8;
-        payload = deflated;
-      }
-    }
-    this.#add(sanitizeName(name), payload, {
+    const {crc, method, payload} = await packEntry(bytes, compress);
+    this.#add(sanitizeName(name), payload ?? bytes, {
       method,
       uncompressed: bytes.length,
-      crc: crc32(bytes),
+      crc,
       lastModified
     });
   }
@@ -309,14 +412,43 @@ export async function collectMaildir(fs, dirPath, name) {
  * gateway, packs every file (cur/ + new/ plus the maildir's own state,
  * minus tmp/ and the header cache) and returns the Blob for the browser's
  * download.
+ *
+ * Preflights the classic-zip ceilings BEFORE reading a byte: an archive
+ * that cannot exist (over 65535 entries, source over the 4 GB ceiling or
+ * a caller-set maxBytes) must fail in milliseconds, not after streaming
+ * the whole folder through the gateway. The running total is re-checked
+ * while packing (gateways without stat, files that grew mid-read).
  * @param {object} fs an fs gateway facade (prepare()'s facade)
  * @param {string} dirPath root-relative path of the maildir directory
  * @param {string} name the maildir's own name (the archive root)
- * @param {{onProgress?: (info: {files: number, total: number}) => void}} [opts]
+ * @param {{onProgress?: (info: {files: number, total: number}) => void,
+ *          maxBytes?: number}} [opts]
  * @returns {Promise<Blob>}
  */
-export async function zipMaildir(fs, dirPath, name, {onProgress = null} = {}) {
+export async function zipMaildir(fs, dirPath, name, {onProgress = null, maxBytes = null} = {}) {
   const {dirs, files} = await collectMaildir(fs, dirPath, name);
+  const totalEntries = dirs.length + files.length;
+  if (totalEntries > U16_MAX) {
+    throw new Error('zip: ' + totalEntries + ' entries — too many for a classic zip (max ' + U16_MAX + ')');
+  }
+  // deflate never grows an entry (non-shrinking content stays STORED), so
+  // the uncompressed total bounds the archive size — the classic format's
+  // 4 GB ceiling unless the caller asked for a tighter cap
+  const budget = maxBytes ?? U32_MAX;
+  const overBudget = what => {
+    throw new Error('zip: the archive source is over the ' + budget + ' byte cap (' + what + ')');
+  };
+  const statOk = typeof fs.reader?.stat === 'function';
+  let planned = 0;
+  if (statOk) {
+    for (const file of files) {
+      const st = await fs.reader.stat(file.path).catch(() => null);
+      planned += st?.kind === 'file' ? (st.size ?? 0) : 0;
+      if (planned > budget) {
+        overBudget(file.arc);
+      }
+    }
+  }
   const builder = new ZipBuilder();
   for (const dir of dirs) {
     builder.addDirectory(dir);
@@ -325,6 +457,13 @@ export async function zipMaildir(fs, dirPath, name, {onProgress = null} = {}) {
   for (const file of files) {
     const blob = await fs.reader.read(file.path);
     const bytes = new Uint8Array(await blob.arrayBuffer());
+    // gateways without stat (and files that grew since) are bounded here
+    if (!statOk) {
+      planned += bytes.length;
+      if (planned > budget) {
+        overBudget(file.arc);
+      }
+    }
     await builder.addFile(file.arc, bytes, {lastModified: blob.lastModified});
     done++;
     if (onProgress) {

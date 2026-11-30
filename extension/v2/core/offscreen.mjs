@@ -54,6 +54,33 @@ function waitForReady() {
   });
 }
 
+/**
+ * Re-handshake with a document this worker incarnation did NOT create
+ * (the service worker restarted while the doc lived): ask the manager to
+ * re-broadcast its boot stamp. Without it activeGen() stays null and the
+ * doc's graceful 'offscreen-close' (gen-checked, dependable closer) is
+ * ignored forever — the document then leans on the throttled renderer
+ * timers of window.close() alone.
+ */
+function pingReady(ms = 3000) {
+  return new Promise(resolve => {
+    const done = () => {
+      clearTimeout(timer);
+      chrome.runtime.onMessage.removeListener(listener);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    const listener = msg => {
+      if (msg?.type === 'offscreen-ready') {
+        readyGen = msg?.gen ?? null;
+        done();
+      }
+    };
+    chrome.runtime.onMessage.addListener(listener);
+    chrome.runtime.sendMessage({type: 'offscreen-ping'}).catch(done);
+  });
+}
+
 // generation stamp of the document this worker generation armed (null once
 // closed) — graceful close requests from an OLD doc must not tear a fresh
 // one down
@@ -65,6 +92,9 @@ let readyGen = null;
 // claim the doc exists beyond its actual lifetime.
 async function ensure(_key) {
   if (await hasOffscreen()) {
+    // re-handshake: this worker incarnation may never have learned the
+    // document's generation (it pre-dates us — see pingReady)
+    await pingReady();
     return true;
   }
   if (!creating) {
@@ -88,9 +118,16 @@ async function ensure(_key) {
     })();
     dlog('offscreen', '[offscreen] acquiring the shared document');
   }
-  const known = await creating;
-  creating = null;   // settled: the next acquire re-checks reality from scratch
-  return known;
+  try {
+    const known = await creating;
+    return known;
+  }
+  finally {
+    // settled either way: a REJECTED create must not poison every later
+    // acquire behind the same promise (a transient boot failure would
+    // otherwise replay itself forever, and closeNow() is not on every path)
+    creating = null;
+  }
 }
 
 /** the generation of the document armed by this worker incarnation (or null) */
