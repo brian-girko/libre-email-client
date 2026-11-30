@@ -1053,6 +1053,32 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       return null;
     };
 
+    // Folders holding UNCLAIMED pending-move markers whose stamped source
+    // folder still exists on the server: their moves are replayed by the
+    // source loop (a server MOVE, the no-MOVE append+delete fallback, or
+    // the wasm core's COPY fallback on MOVE-less servers). When such a
+    // replay already half-landed in an earlier run (the append/COPY hit
+    // the server, the response was lost and the snapshot never committed),
+    // the landed copy is a fresh uid neither K nor any committed record
+    // vouches for — mining this folder's fresh uids below gives those
+    // identities to `newIds`, so pushServerMove's msgid guard can match
+    // the marker against the landed copy and downgrade to purge+delete
+    // instead of re-appending a duplicate. It costs nothing in the steady
+    // case (nothing landed → no fresh uid to mine), and the mined bytes
+    // ride the raws cache straight into the arrival pull when something
+    // did land.
+    const moveHolders = new Set();
+    for (const [fmd5, list] of interlopersBy) {
+      if (!fmd5ToFolder.has(fmd5)) {
+        continue;
+      }
+      for (const {folder, entry} of list) {
+        if (!entry.claimed) {
+          moveHolders.add(folder);
+        }
+      }
+    }
+
     /**
      * Plan a server-side move of folder/uid into toFolder. A server that
      * has proven it cannot MOVE (the prefs latch moveSupported:false — a
@@ -1068,8 +1094,39 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
      * moveServer kind so no destructive-op gate can strip the delete —
      * a verified pending move deletes its source with the same authority
      * a server MOVE does.
+     *
+     * Blind-replay guard for BOTH move flavors: a previous run's replay may
+     * have half-landed while its response was lost — the fallback's APPEND
+     * or the wasm core's internal COPY (servers without the MOVE
+     * capability) — leaving the message already served in the destination;
+     * replaying the move would DUPLICATE it there (both copies would be
+     * committed and tracked forever). The marker's identity is checked
+     * against every surveyed folder (the destination included — this run's
+     * mining knows the fresh uid; the source row itself is the skip key):
+     * a hit means the move is already half-applied, so no move/upload is
+     * planned — the stale marker is purged (the canonical destination copy
+     * arrives with the ordinary arrival pull) and the source uid is deleted
+     * with the same authority a replayed MOVE deletes it (`approved`, so
+     * the purge gate cannot strip a verified pending move's delete). A null
+     * msgid (no identity to match) keeps the classic op: the facade never
+     * replays an ambiguous mutation in-run, and the next run's survey
+     * dedupes by whatever identity it can learn.
      */
-    function pushServerMove(folder, uid, entry, toFolder, msgid, extra = {}) {
+    async function pushServerMove(folder, uid, entry, toFolder, msgid,
+      {skipServedCheck = false, ...extra} = {}) {
+      const served = skipServedCheck
+        ? null
+        : await msgidServedElsewhere(msgid, `${folder}/${uid}`);
+      if (served) {
+        entry.claimed = true;
+        claimedInterlopers.add(entry);
+        ops.push({kind: 'purgeLocal', folder: toFolder, uid: entry.uid, entry});
+        ops.push({kind: 'deleteServer', folder, uid, msgid: msgid ?? null, approved: true});
+        warnings.push(`${toFolder}: pending move of ${folder}/${uid} was already ` +
+          `replayed on the server in "${served.folder}" — stale marker dropped, ` +
+          `source uid deleted: ${entry.fileName}`);
+        return;
+      }
       if (!noMoveServer) {
         ops.push({kind: 'moveServer', folder, uid, entry, toFolder, msgid, ...extra});
         return;
@@ -1134,10 +1191,22 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       // Only headerless mail (no Message-ID → sha256-of-raw fallback) still
       // requires a raw download: adopt-and-mine replaces the old mine-all.
       const adopted = new Map();
-      const mine = (moveCandidates ? fresh : [...(heal ?? [])])
+      // the replay-guard mining (moveHolders above): fresh uids of a folder
+      // holding replayable markers join the mine when no other server-side
+      // move makes mining happen — heal uids always verify against the raw
+      // bytes, guard uids adopt the survey's ENVELOPE msgid when it has one
+      const healSet = new Set(heal ?? []);
+      const guard = !moveCandidates && moveHolders.has(F.name);
+      const mineSet = new Set(moveCandidates ? fresh : healSet);
+      if (guard) {
+        for (const uid of fresh) {
+          mineSet.add(uid);
+        }
+      }
+      const mine = [...mineSet]
         .filter(uid => {
-          if (!moveCandidates) {
-            return true;   // heal path always verifies against the raw bytes
+          if (healSet.has(uid) || (!moveCandidates && !guard)) {
+            return true;   // the heal path always verifies against the raw bytes
           }
           const surveyId = F.server.get(uid)?.msgid;
           if (surveyId) {
@@ -1165,7 +1234,8 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       emitLog('mining', `envelope-adopted ${adoptedTotal} new message(s) in total — raw downloads only for mail without a Message-ID header`);
     }
     if (!moveCandidates && [...folders.values()].some(F =>
-      !F.resync && !F.localMissing && [...F.server.keys()].some(uid =>
+      !F.resync && !F.localMissing && !moveHolders.has(F.name) &&
+      [...F.server.keys()].some(uid =>
         !F.last?.messages?.[uid] && !healUids.get(F.name)?.has(uid)))) {
       emitLog('mining', 'skipped: no possible server-side moves; new messages go straight to pulls');
     }
@@ -1402,7 +1472,10 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       }
       entry.claimed = true;
       claimedInterlopers.add(entry);
-      pushServerMove(name, uid, entry, dst, fileId, {healed: true});
+      // the served-check already ran above (same skip key) — the planner's
+      // own guard inside pushServerMove would only repeat it
+      await pushServerMove(name, uid, entry, dst, fileId,
+        {healed: true, skipServedCheck: true});
       emitLog('plan', `${name}: uid ${uid} snapshot record lost, pending move to "${dst}" verified by msgid — replayed as a server move`);
       await sweepDuplicates(dst, entry);
       return true;
@@ -1516,7 +1589,7 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
           }
         const moved = findInterloper(name, uid);
         if (moved) {
-          pushServerMove(name, uid, moved.entry, moved.folder,
+          await pushServerMove(name, uid, moved.entry, moved.folder,
             messages[uid]?.msgid ?? null);
           await sweepDuplicates(moved.folder, moved.entry);
         }
@@ -1661,7 +1734,7 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
         // in K, gone locally, still on the server
         const moved = findInterloper(name, uid);
         if (moved) {
-          pushServerMove(name, uid, moved.entry, moved.folder,
+          await pushServerMove(name, uid, moved.entry, moved.folder,
             k.msgid ?? null);
           await sweepDuplicates(moved.folder, moved.entry);
           continue;
@@ -2503,6 +2576,13 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
             break;
           }
           case 'append': {
+            // The facade never replays an ambiguous APPEND (a post-dispatch
+            // failure is rethrown tagged, not retried — see client.mjs's
+            // replayDecision), so reaching removeMessage below means the
+            // upload is CONFIRMED. An ambiguous failure keeps the file: the
+            // snapshot stays uncommitted, the next run re-classifies under
+            // fresh server truth and its Message-ID dedup drops the re-plan
+            // when the first append already landed.
             const raw = await store.readFile(op.entry);
             await select(op.folder, {force: true});
             await mail.uploadMail(op.folder, raw, op.flags ?? []);

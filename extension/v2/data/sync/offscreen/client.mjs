@@ -18,6 +18,13 @@
 // ("timed out after …") and aborts on; the teardown close is capped at
 // 10 s so a jammed stack can never hold the session's finally.
 //
+// Retry contract: reads rebuild-and-retry once on any failure. Mutations
+// (upload/move/delete/flags/create/deleteDir — run.mutation) are NEVER
+// blindly replayed after dispatch: an ambiguous failure (the server may
+// have applied the command) is rethrown tagged, and the engine's next run
+// reconciles the still-local file under server truth instead of this
+// facade re-sending the bytes. See replayDecision.
+//
 // Usage:
 //   const bridgeUrl = await chrome.runtime.sendMessage({type:'sync-bridge-ensure'});
 //   const mail = createClient({host, port, secure, user, pass, bridgeUrl});
@@ -38,11 +45,47 @@ import {createMailApi} from '/core/rust-imap-client/api.mjs';
 
 const WASM_URL = '/core/rust-imap-client/mail_core_bg.wasm';
 
-export function createClient(settings) {
+/**
+ * The replay decision for one failed facade call — pure, exported for
+ * tests. Reads are replayable on any failure (a re-fetch cannot change
+ * server state). Mutations (APPEND/MOVE/COPY/STORE/EXPUNGE/CREATE/DELETE)
+ * are replayed only when the command provably never reached the session:
+ * the error is preDispatch-tagged by core api.mjs (a queue-time rejection
+ * before the wasm command was handed over). Everything else — a transport
+ * drop after the command went out (the server may have applied it), or a
+ * ceiling timeout while the command may still be in flight — is AMBIGUOUS:
+ * replaying would duplicate uploaded mail. The caller gets the error back
+ * tagged instead, and the sync engine's next run reconciles the pending
+ * local file under server truth (its Message-ID dedup drops the re-plan
+ * when the first append already landed).
+ * @param {boolean} mutation true when fn mutates server state
+ * @param {Error} e the failure
+ * @returns {'replay'|'ambiguous'}
+ */
+export function replayDecision(mutation, e) {
+  if (!mutation || e?.preDispatch === true) {
+    return 'replay';
+  }
+  return 'ambiguous';
+}
+
+/** Tag a mutation failure as outcome-unknown so no caller can mistake it
+ *  for a plain error ("nothing happened") — the message says what to do. */
+function ambiguous(e) {
+  const err = e instanceof Error ? e : new Error(String(e?.message ?? e));
+  err.ambiguous = true;
+  err.message = `${err.message} (mutation outcome unknown — the server may ` +
+    'have applied it; not replayed, the next sync reconciles)';
+  return err;
+}
+
+export function createClient(settings, deps = {}) {
   const cfg = {
     secure: true,
     ...settings
   };
+  // Injectable for tests — the production wiring always uses the core api.
+  const mailApiFactory = deps.createMailApi ?? createMailApi;
 
   // The live stack {bridge, api} — or null. Any command on a null pipe
   // rebuilds it; any failure tears it down so the next command starts clean.
@@ -101,7 +144,7 @@ export function createClient(settings) {
       throw new Error(`failed to load ${WASM_URL}: ${res.status}`);
     }
     const wasmBytes = new Uint8Array(await res.arrayBuffer());
-    ts.api = await createMailApi({
+    ts.api = await mailApiFactory({
       bridgeUrl: cfg.bridgeUrl,
       host: cfg.host,
       port: cfg.port,
@@ -150,10 +193,18 @@ export function createClient(settings) {
   // Runs fn against the live MailApi. First failure on a healthy stack is
   // retried exactly once after a rebuild: a restarted server, or a bridge the
   // sandbox dropped, must degrade into a slow page load, not an error.
+  // Mutating calls (run.mutation below) are the exception: a dispatched
+  // command whose outcome is unknown — the transport died after the server
+  // applied it, or the call ceiling fired while it was still in flight — is
+  // NEVER replayed (that would duplicate uploaded mail); the failure is
+  // rethrown tagged as ambiguous and the sync engine's next run reconciles
+  // under server truth. Only provable pre-dispatch failures (the stack was
+  // never built, or core api.mjs rejected the call at queue time) and read
+  // calls get the rebuild-once retry.
   // The build (wasm session + login — the IMAP dial) and the call itself
   // both ride the call ceiling, so a dead network or a wedged stream
   // settles instead of hanging the session.
-  async function run(fn) {
+  async function run(fn, {mutation = false} = {}) {
     for (let attempt = 0; ; attempt++) {
       if (!pipe) {
         if (shuttingDown) {
@@ -178,14 +229,25 @@ export function createClient(settings) {
         return await withCeiling('call', fn(ts.api));
       }
       catch (e) {
-        say(`request failed${attempt === 0 ? '; rebuilding once' : ''}: ${e?.message || e}`);
         await bringDown(ts).catch(() => {});
-        if (attempt > 0 || shuttingDown) {
-          throw e;
+        const replay = replayDecision(mutation, e);
+        if (replay === 'replay' && attempt === 0 && !shuttingDown) {
+          say(`request failed; rebuilding once: ${e?.message || e}`);
+          continue;
         }
+        if (replay === 'ambiguous') {
+          say(`request failed; outcome UNKNOWN — not replayed: ${e?.message || e}`);
+          throw ambiguous(e);
+        }
+        say(`request failed: ${e?.message || e}`);
+        throw e;
       }
     }
   }
+  // The mutating variant: every server-state changer below routes through
+  // this — see run() and replayDecision for the never-replay-after-dispatch
+  // contract.
+  run.mutation = fn => run(fn, {mutation: true});
 
   async function needOpenDir(name) {
     if (selected === name) {
@@ -357,7 +419,7 @@ export function createClient(settings) {
         throw new Error('uploadMail: mailbox name required');
       }
       const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-      return run(async api => {
+      return run.mutation(async api => {
         if (typeof api.appendMail !== 'function') {
           throw new Error('uploadMail: core MailApi build has no appendMail; wire the append_message passthrough into core/rust-imap-client/api.mjs');
         }
@@ -373,7 +435,7 @@ export function createClient(settings) {
     /** UID STORE add/remove flags on the selected dir */
     async markMail(uids, addFlags = [], removeFlags = []) {
       const list = Array.isArray(uids) ? uids : [uids];
-      await run(api => api.setFlags(list, addFlags, removeFlags));
+      await run.mutation(api => api.setFlags(list, addFlags, removeFlags));
     },
 
     /** mark one message as seen (read) */
@@ -384,13 +446,13 @@ export function createClient(settings) {
     /** marks \\Deleted and purges from the server (deleteMessages runs expunge when available) */
     async deleteMail(uids) {
       const list = Array.isArray(uids) ? uids : [uids];
-      await run(api => api.deleteMessages(list));
+      await run.mutation(api => api.deleteMessages(list));
     },
 
     /** MOVE of uids into another mailbox (trash/archive) */
     async moveMail(uids, mailbox) {
       const list = Array.isArray(uids) ? uids : [uids];
-      await run(api => api.moveTo(list, mailbox));
+      await run.mutation(api => api.moveTo(list, mailbox));
     },
 
     /** CREATE of one mailbox on the server (locally-born dirs) */
@@ -398,7 +460,7 @@ export function createClient(settings) {
       if (!name || typeof name !== 'string') {
         throw new Error('createDir: folder name required');
       }
-      await run(async api => {
+      await run.mutation(async api => {
         if (typeof api.createDir !== 'function') {
           throw new Error('createDir: core MailApi build has no createDir; wire a create passthrough next to the other mutation wrappers in core/rust-imap-client/api.mjs');
         }
@@ -411,7 +473,7 @@ export function createClient(settings) {
       if (!name || typeof name !== 'string') {
         throw new Error('deleteDir: folder name required');
       }
-      await run(async api => {
+      await run.mutation(async api => {
         if (typeof api.deleteDir !== 'function') {
           throw new Error('deleteDir: core MailApi build has no deleteDir; wire a delete passthrough next to the other mutation wrappers in core/rust-imap-client/api.mjs');
         }

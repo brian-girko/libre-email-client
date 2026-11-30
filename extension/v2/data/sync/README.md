@@ -319,6 +319,27 @@ const info = await mail.info();  // {account, secure, dirs, status, selected}
 | `currentDir()` | the SELECTed dir or `null` |
 | `close()` | LOGOUT + bridge teardown; the client is spent afterwards |
 
+### Retry contract (mutation duplication guard)
+
+Reads rebuild-and-retry once on any failure — a restarted server or a
+dropped bridge must degrade into a slow page load, not an error. Mutations
+(`uploadMail`, `moveMail`, `deleteMail`, `markMail`/`seeMail`,
+`createDir`, `deleteDir`) follow the opposite rule: a dispatched command
+whose outcome is unknown is **never replayed**. A transport drop after the
+server applied an APPEND (or the call ceiling firing while the command is
+still in flight) used to re-send the bytes on the rebuilt stack — the
+fault-injection harness observed two identical APPENDs for one upload, and
+both copies then persist on the server forever. The facade now classifies
+every mutation failure (`replayDecision` in `client.mjs`): only provable
+pre-dispatch rejections are retried — the stack boot itself, and the
+queue-time rejections core `api.mjs` tags with `preDispatch` (the command
+was never handed to the session). Everything else is rethrown **tagged
+`ambiguous`** with an explicit "outcome unknown" message; the sync engine's
+failed-op path keeps the local file, and the next run's survey reconciles
+under server truth — its Message-ID dedup drops the re-plan when the first
+append already landed. The engine's own cross-run replay was already
+guarded this way; the in-run facade retry was the one unguarded window.
+
 ## How it works (for the sync engine author)
 
 1. **Bridge** — the first command with no live session boots a persistent
@@ -576,7 +597,33 @@ build) is matched through its canonical local file's identity, and the
 post-apply commit computes the msgid from the local file instead of
 writing null. Non-mail in a pending-move name stays on disk, warned.
 
+**The fallback never re-appends a half-applied move.** A previous run's
+append may have landed while its tagged response was lost (the facade does
+not replay ambiguous mutations in-run — see the retry contract above — but
+the NEXT run re-plans the op from scratch): the server then already serves
+the message in the destination, and a second APPEND would duplicate it
+permanently (both copies would be committed and tracked). Before planning
+the fallback — the real MOVE replay too, for the wasm core's COPY fallback
+on MOVE-less servers — `pushServerMove` matches the marker's msgid against
+every surveyed folder (the destination included; folders holding
+replayable markers get their fresh uids mined so an uncommitted earlier
+replay is visible). A hit means the move is already half-applied: the
+stale marker is purged (the canonical destination copy arrives with the
+ordinary arrival pull, using the bytes mining already downloaded) and the
+source uid is deleted with `approved: true` — the same authority a
+replayed MOVE deletes its source, so the purge gate cannot strip a
+verified pending move's delete. A marker whose msgid is null (no identity
+to match) keeps the classic append+delete op; the facade's no-replay rule
+and the next run's dedup remain its guards.
+
 - Facade: `createClient(...).uploadMail(mailbox, raw)` → calls `api.appendMail`.
+  Mutating facades ride `run.mutation` — the never-replay-after-dispatch
+  contract (see "Retry contract" above): `uploadMail`, `moveMail`,
+  `deleteMail`, `markMail`/`seeMail`, `createDir`, `deleteDir`. Reads keep
+  the rebuild-once retry. An ambiguous failure rejects tagged
+  (`e.ambiguous === true`) with an "outcome unknown" message — the engine's
+  failed-op narration shows it as-is, and the still-local file is reconciled
+  by the next run's survey.
 - Layered below it in `core/rust-imap-client/api.mjs` (shared MailApi): the
   wasm core exports APPEND (`upload_mail`) in all current builds; the
   guards below are legacy fallbacks for very old cores. When a build

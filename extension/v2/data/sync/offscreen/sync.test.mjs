@@ -63,6 +63,12 @@ function mockMail(server, {failMove = false, moveError = 'mock-fs: move failed',
     deletes: [],
     // every markMail call — {folder, uid, add, remove}
     marks: [],
+    // every uploadMail call — {folder, bytes}: the duplicate-append guard
+    // pins exactly what was APPENDed, when
+    uploads: [],
+    // every moveMail call — {folder, uids, mailbox}: the real-MOVE guard
+    // pins when a MOVE/COPY was actually sent
+    moves: [],
     async folders() {
       return [...server.keys()].map(name => ({name, delimiter: '.', attrs: []}));
     },
@@ -111,6 +117,7 @@ function mockMail(server, {failMove = false, moveError = 'mock-fs: move failed',
       return {uid, folder: this.current, size: dir.raws.get(uid).length, raw: dir.raws.get(uid)};
     },
     async moveMail(uid, mailbox) {
+      this.moves.push({folder: this.current, uids: (Array.isArray(uid) ? uid : [uid]).map(Number), mailbox});
       if (failMove) {
         throw new Error(moveError);
       }
@@ -142,6 +149,7 @@ function mockMail(server, {failMove = false, moveError = 'mock-fs: move failed',
      * the raw for the post-pull FETCH.
      */
     async uploadMail(mailbox, raw, flags = []) {
+      this.uploads.push({folder: mailbox, bytes: raw.byteLength});
       const dst = server.get(mailbox);
       const uid = dst.status.uidnext;
       dst.status.uidnext += 1;
@@ -2149,6 +2157,145 @@ const emptyFolders = () => ({
   assert.equal(store.saved.length, 1, 'the snapshot committed');
   assert.equal(store.saved[0].folders['Silent.Broken Links'].messages[11].msgid, m5,
     'the snapshot carries the moved message under its fresh uid');
+}
+
+// ---- scenario H2: the fallback's append already landed — never re-upload ---
+// A previous run's fallback append hit the server while its tagged response
+// was lost, and the run died before the delete half (snapshot uncommitted):
+// the server already serves the message in the destination (fresh uid 11),
+// the source uid is still there, the marker is still on disk. The plan must
+// recognize the half-applied move through the destination's mined identity
+// and downgrade to purgeLocal (stale marker) + approved deleteServer (the
+// move's source delete) — an APPEND here would DUPLICATE the message on the
+// server, and both copies would be committed forever (the facade's in-run
+// no-replay cannot help across runs: this run re-plans the op from scratch).
+{
+  const m5 = await idOf('m5');
+  // fresh state per engine: plan() stamps `claimed` on the listing
+  // entries it consumes, so the dry engine and the run engine must not
+  // share one listings object
+  const freshServer = () => new Map([
+    ['INBOX', dirState(1000, 9, [[5, 'm5']])],
+    // uid 11 = the earlier run's landed append, fresh to the snapshot
+    ['Silent.Broken Links', dirState(2000, 12, [[11, 'm5']])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      'INBOX': {uidvalidity: 1000, uidnext: 9, messages: {
+        5: {msgid: m5, flags: []}
+      }},
+      'Silent.Broken Links': {uidvalidity: 2000, uidnext: 11, messages: {}}
+    }
+  };
+  const interloperName = makeFilename('INBOX', 5, [], {unique: 'u5', fmd5: md5hex('INBOX')});
+  const freshListings = () => new Map([
+    ['INBOX', listing([])],
+    ['Silent.Broken Links', listing([], [
+      fileEntry(interloperName, 5, md5hex('INBOX'), rawOf('m5'))
+    ])]
+  ]);
+
+  // the dry plan alone shows the downgrade
+  const dryStore = mockStore(snapshot, freshListings(), '/', false, {moveSupported: false});
+  const dryEngine = createSync(mockMail(freshServer()), dryStore, {log: quietLog});
+  const {plan: dryPlan} = await dryEngine.plan();
+  assert.deepEqual(dryPlan.ops.map(o => o.kind), ['purgeLocal', 'deleteServer', 'pull'],
+    'no upload op — the move is already half-applied: ' +
+    JSON.stringify(dryPlan.ops.map(describeOp)));
+  assert.equal(dryPlan.ops[1].approved, true,
+    'the source delete carries the replayed-move authority (no purge gate): ' +
+    describeOp(dryPlan.ops[1]));
+  assert.equal(dryPlan.ops[0].entry.fileName, interloperName,
+    'the stale marker is the purged file');
+
+  // the full run completes the move WITHOUT a second append
+  const server = freshServer();
+  const store = mockStore(snapshot, freshListings(), '/', false, {moveSupported: false});
+  const mail = mockMail(server);
+  const engine = createSync(mail, store, {log: quietLog});
+  const {summary} = await engine.run({dry: false});
+
+  assert.equal(summary.failed, 0, 'the run is clean');
+  assert.deepEqual(mail.uploads, [],
+    'the destination was NEVER uploaded to — no duplicate APPEND');
+  assert.deepEqual(mail.deletes, [{folder: 'INBOX', uids: [5]}],
+    'the source uid was deleted on the server');
+  assert.ok(!server.get('INBOX').rows.has(5),
+    'the message left its source folder');
+  assert.equal(server.get('Silent.Broken Links').rows.size, 1,
+    'the destination still holds exactly ONE copy of the message');
+  assert.ok(server.get('Silent.Broken Links').rows.has(11),
+    'the landed copy keeps its uid (nothing re-uploaded beside it)');
+  assert.equal(store.removed.length, 1,
+    'the stale marker left the disk (the canonical copy arrives with the pull)');
+  assert.equal(mail.fetches, 1,
+    'one download: the mined raw rides the raws cache into the arrival pull');
+  assert.deepEqual(store.written, [{
+    folder: 'Silent.Broken Links', uid: 11, flags: [], bytes: rawOf('m5').length, fmd5: null
+  }], 'the canonical destination copy was pulled under its own uid');
+  assert.equal(store.saved.length, 1, 'the snapshot committed');
+  assert.equal(store.saved[0].folders['Silent.Broken Links'].messages[11].msgid, m5,
+    'the snapshot tracks the half-applied move\'s landed copy');
+}
+
+// ---- scenario H3: the same guard for the REAL-MOVE replay ------------------
+// A server can also half-land a move without the capability: the wasm core
+// falls back to COPY+\Deleted+EXPUNGE when MOVE is not advertised, and an
+// ambiguous COPY failure (response lost after the server applied it) leaves
+// the destination holding the copy while the replay is planned as a real
+// MOVE again (moveSupported is only latched for the definitive missing-
+// export error). The served-check must downgrade this shape too — no second
+// COPY/MOVE, the stale marker purged, the source deleted.
+{
+  const m5 = await idOf('m5');
+  const freshServer = () => new Map([
+    ['INBOX', dirState(1000, 9, [[5, 'm5']])],
+    ['Silent.Broken Links', dirState(2000, 12, [[11, 'm5']])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      'INBOX': {uidvalidity: 1000, uidnext: 9, messages: {
+        5: {msgid: m5, flags: []}
+      }},
+      'Silent.Broken Links': {uidvalidity: 2000, uidnext: 11, messages: {}}
+    }
+  };
+  const interloperName = makeFilename('INBOX', 5, [], {unique: 'u5', fmd5: md5hex('INBOX')});
+  const freshListings = () => new Map([
+    ['INBOX', listing([])],
+    ['Silent.Broken Links', listing([], [
+      fileEntry(interloperName, 5, md5hex('INBOX'), rawOf('m5'))
+    ])]
+  ]);
+
+  // no prefs latch (moveSupported unset): the MOVE replay path is live —
+  // and the guard still downgrades it
+  const dryStore = mockStore(snapshot, freshListings());
+  const dryEngine = createSync(mockMail(freshServer()), dryStore, {log: quietLog});
+  const {plan: dryPlan} = await dryEngine.plan();
+  assert.deepEqual(dryPlan.ops.map(o => o.kind), ['purgeLocal', 'deleteServer', 'pull'],
+    'a real MOVE replay that already half-landed downgrades the same way: ' +
+    JSON.stringify(dryPlan.ops.map(describeOp)));
+  assert.ok(!dryPlan.ops.some(o => o.kind === 'moveServer'),
+    'no second MOVE/COPY is planned');
+  assert.equal(dryPlan.ops[1].approved, true,
+    'the source delete rides the replayed-move authority');
+
+  const server = freshServer();
+  const store = mockStore(snapshot, freshListings());
+  const mail = mockMail(server);
+  const engine = createSync(mail, store, {log: quietLog});
+  const {summary} = await engine.run({dry: false});
+
+  assert.equal(summary.failed, 0, 'the run is clean');
+  assert.deepEqual(mail.uploads, [], 'nothing was APPENDed');
+  assert.equal(mail.moves.length, 0, 'no server MOVE was sent');
+  assert.deepEqual(mail.deletes, [{folder: 'INBOX', uids: [5]}],
+    'only the source delete went out');
+  assert.equal(server.get('Silent.Broken Links').rows.size, 1,
+    'the destination still holds exactly ONE copy');
 }
 
 // ---- post-apply sweep derivation ------------------------------------------

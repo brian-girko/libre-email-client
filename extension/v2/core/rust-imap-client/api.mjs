@@ -315,10 +315,21 @@ export async function createMailApi(cfg) {
     // cross-feed each other's responses. Run every client call through this
     // FIFO chain; concurrent callers just queue up.
     let tail = Promise.resolve();
+    // Queue-time rejection: thrown before the wasm command was handed to
+    // the session, so the command was never dispatched — a caller's
+    // reconnect-retry can replay it with zero duplicate-application risk.
+    // Every post-dispatch failure stays untagged: for a mutation those are
+    // ambiguous (the server may have applied it — see the sync facade's
+    // replayDecision, which replays tagged errors only).
+    const preDispatchFail = (msg) => {
+        const e = new Error(msg);
+        e.preDispatch = true;
+        return e;
+    };
     const clientCall = (name, args = [], {postCheck = true} = {}) => {
         const run = tail.then(() => {
-            if (!client) throw new Error('not connected; call connect() first');
-            if (transportDown) throw new Error('io: transport closed');
+            if (!client) throw preDispatchFail('not connected; call connect() first');
+            if (transportDown) throw preDispatchFail('io: transport closed');
             return client[name](...args).catch(rethrow);
         }).then((value) => {
             // Mutations opt out (postCheck: false) so an already-applied
