@@ -647,6 +647,43 @@ ok('flag reconcile also lands on commit only (no in-place cache flip)');
   ok('\\Deleted interlopers leave every view (deleted routed mail stays deleted)');
 }
 
+// ---- 8c. a pending-move marker and a canonical file with the SAME numeric
+// uid coexist — the listing dedups per uid space (source FMD5), never per
+// bare number. A marker for INBOX/5 living in Work while Work holds its own
+// uid 5 used to exile one of the two as `duplicate-uid`: the loser dropped
+// out of the listing entirely, so the sync either lost the pending move
+// (marker purged as a local-born duplicate while the source read as a
+// local deletion) or shadowed the canonical copy with the marker.
+
+{
+  const {md5hex} = await import('/data/sync/maildir.mjs');
+  const collRoot = new MockDir(null, 'coll-root');
+  const collFs = await prepare('coll-test', {handle: collRoot, fresh: true});
+  const collStore = new MaildirStore(collFs, 'acc3');
+  await collStore.open();
+  const canonical = new TextEncoder().encode('From: a@x.y\r\n\r\nlives here\r\n');
+  const moved = new TextEncoder().encode('From: b@x.y\r\n\r\non its way\r\n');
+  await collStore.writeMessage('Work', 5, ['\\Flagged'], canonical);
+  // the pending-move marker: INBOX's FMD5 and INBOX's uid 5 — the same
+  // number in a different folder's uid space
+  await collStore.writeMessage('Work', 5, [], moved, {fmd5: md5hex('INBOX')});
+
+  const coll = await collStore.listLocal('Work');
+  assert.equal(coll.entries.size, 1,
+    'the canonical Work/5 stays a tracked entry');
+  assert.equal(coll.interlopers.length, 1,
+    'the INBOX/5 marker stays a tracked interloper beside it');
+  assert.equal(coll.excluded.length, 0,
+    'nothing is exiled as duplicate-uid: the uid spaces never collide');
+  const canonicalEntry = [...coll.entries.values()][0];
+  assert.equal(canonicalEntry.uid, 5);
+  assert.deepEqual(canonicalEntry.flags, ['\\Flagged']);
+  const markerEntry = coll.interlopers[0];
+  assert.equal(markerEntry.uid, 5);
+  assert.equal(markerEntry.fmd5, md5hex('INBOX'));
+  ok('pending-move marker and canonical mail share a numeric uid untouched (per-space dedup)');
+}
+
 // ---- 9. the header-index sidecar follows the messages it caches -------------
 //
 // store.wipe() (the UIDVALIDITY resync) must remove <folder>/.headers.json:

@@ -445,7 +445,14 @@ non-mail is kept with its warning. Every run, the plan either claims the
 file into an op list or declares it unclaimable — there is no
 "renamed and hoped the next scan gets it" state, no invented surrogate
 UIDs, and scoped (`--dir`) runs never classify or purge other folders'
-files.
+files. The dedup runs per UID SPACE, not per bare number: canonical files
+are keyed by their own folder's numeric uid, foreign-FMD5 pending-move
+markers by `<source-fmd5>/<uid>`. A pending move of INBOX/5 into a folder
+that already holds its own Work/5 therefore keeps both files fully
+tracked — the marker is an interloper, the canonical mail an entry —
+where a shared numeric namespace used to exile one of the two as a
+`duplicate-uid` loser (losing the move to a purge while the source read
+as a local deletion, or shadowing real mail with the marker).
 
 Server surveys are **incremental — three tiers, cheapest first**. Every
 folder's SELECT already returns the counters the tiers key on: `EXISTS`,
@@ -556,20 +563,26 @@ matching between "vanished from server" and "new in another server folder".
 Flag edits on a message that is missing from the snapshot (adoption path)
 are the exception: the local file is the only evidence that message has, so
 its flags push to the server (local flag edits never get rewritten back to
-the server's rows).
+the server's rows). Pending-move markers follow the same exception: a
+flag edit on the marker is STOREd to the source uid before the MOVE so
+the fresh destination uid inherits it (see the pairing below).
 
 **Lost-move self-heal:** a pending local move whose snapshot record is gone
 while the server still serves the source uid used to misfire twice at once —
 the source uid classified as brand-new mail (a re-pull that *reverted* the
 user's move) and the moved file was left unmatched forever. The classifier
 now reconciles that shape: a foreign-FMD5 file claiming a `S−K` uid of its
-stamped source folder is verified against the server (msgid from the mined
-raw — the mining gate fetches it even when no other server-side move is
-possible; byte-size equality is the fallback when the raw budget is
-exhausted). A match replays the move as one server MOVE (plus removal of
-same-content duplicate-uid files shadowing it); a match whose message
-already sits in the destination on the server drops only the stale local
-file; a mismatch (uid reused by different mail) keeps the file, warns, and
+stamped source folder is verified against the server by IDENTITY ONLY —
+the survey's ENVELOPE msgid for the source uid first (fetched even for
+snapshot-lost rows, no raw download needed), else the mined raw's msgid
+(the mining gate fetches it even when no other server-side move is
+possible). Byte-size equality is deliberately never accepted: two
+different messages of the same size have authorized moving the wrong mail
+and expunging the source. A match replays the move as one server MOVE
+(plus removal of same-content duplicate-uid files shadowing it); a match
+whose message already sits in the destination on the server drops only the
+stale local file; a mismatch — or an identity the run could not learn (no
+ENVELOPE msgid and the raw fetch failed) — keeps the file, warns, and
 takes the normal re-pull. Scoped (`--dir`) runs survey the folder holding
 the pending-move file as a restricted extra, so a sync of the *source* dir
 replays the move too. A server that cannot MOVE at all (a core build
@@ -613,9 +626,17 @@ stale marker is purged (the canonical destination copy arrives with the
 ordinary arrival pull, using the bytes mining already downloaded) and the
 source uid is deleted with `approved: true` — the same authority a
 replayed MOVE deletes its source, so the purge gate cannot strip a
-verified pending move's delete. A marker whose msgid is null (no identity
-to match) keeps the classic append+delete op; the facade's no-replay rule
-and the next run's dedup remain its guards.
+verified pending move's delete. A marker whose snapshot record carries no
+msgid gets one read of its own file (the file is the message) before the
+guard gives up on identity. And when a replay CANNOT be proven either way
+— the destination holds a fresh uid this run could not identify (a failed
+mining fetch, or an old core with no ENVELOPE whose raw never arrived), or
+the marker itself proved unreadable — the fallback is DEFERRED, never
+retried blind: the marker stays claimed but unplanned (the final sweep
+cannot purge it as stale), the warning names the unidentifiable fresh
+uid(s), and the pending-move report keeps the dir dirty so the next run
+re-mines and replays. A move that stalls this way recovers the moment the
+identity is learnable; a duplicated message never un-happens.
 
 - Facade: `createClient(...).uploadMail(mailbox, raw)` → calls `api.appendMail`.
   Mutating facades ride `run.mutation` — the never-replay-after-dispatch
@@ -876,7 +897,13 @@ ONE new row matches the copy's byte size — and renames the file in place
 (`store.moveMessage(dest, entry, dest, newUid, {flags})`: dest FMD5, new
 UID, the fresh server row's flags), the snapshot msgid coming from the
 local copy. No re-download — the standard two-way-mirror behavior
-(isync/mbsync rewrite their filename the same way). A pairing that is
+(isync/mbsync rewrite their filename the same way). The fresh row's flags
+carry the marker's local edits: flag changes made on a pending move are
+STOREd to the source uid BEFORE the MOVE (`pushServerMove` plans a
+`flagsServer` op first), so the server itself propagates them and the
+rename cannot erase a local read/flag/star made while the move was
+pending (the APPEND flavor needs no such op — its upload already carries
+the marker's full local flag set). A pairing that is
 ambiguous (equal sizes, no row, unreadable copy, failed rename) falls back
 to the old shape — the marker is dropped and the fresh UID pulled — and a
 kept-but-unremoved marker can never wedge the next run either: the final

@@ -1119,32 +1119,93 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
      * planned — the stale marker is purged (the canonical destination copy
      * arrives with the ordinary arrival pull) and the source uid is deleted
      * with the same authority a replayed MOVE deletes it (`approved`, so
-     * the purge gate cannot strip a verified pending move's delete). A null
-     * msgid (no identity to match) keeps the classic op: the facade never
-     * replays an ambiguous mutation in-run, and the next run's survey
-     * dedupes by whatever identity it can learn.
+     * the purge gate cannot strip a verified pending move's delete). A
+     * marker whose snapshot record carries no identity gets one read of
+     * its own file — the file IS the message — so the guard covers
+     * identity-less snapshot rows too.
+     *
+     * The APPEND flavor carries one more reconciliation duty before it may
+     * retry: a half-landed append is only visible through the landed copy's
+     * LEARNED identity. When the destination still holds a fresh uid this
+     * run could not identify (its mining fetch failed, or an old core
+     * serves no ENVELOPE and the raw never arrived), or the marker itself
+     * proved identity-less, NOBODY can prove the move did not half-apply —
+     * and a blind retry would append another destination copy on every
+     * run. The move is therefore DEFERRED: the marker stays claimed but
+     * unplanned (the final sweep cannot purge it as stale), the
+     * pending-move report keeps the dir dirty, and the next run re-mines
+     * the fresh uids — the replay proceeds once every fresh uid is
+     * identified (the guard then downgrades a landed copy) or the
+     * destination provably holds no fresh uid at all (nothing landed).
      */
     async function pushServerMove(folder, uid, entry, toFolder, msgid,
       {skipServedCheck = false, ...extra} = {}) {
+      // a null identity (a snapshot record that never learned one) is
+      // recovered from the marker file itself — the file is the message
+      const fileId = msgid ?? await localMsgid(entry);
       const served = skipServedCheck
         ? null
-        : await msgidServedElsewhere(msgid, `${folder}/${uid}`);
+        : await msgidServedElsewhere(fileId, `${folder}/${uid}`);
       if (served) {
         entry.claimed = true;
         claimedInterlopers.add(entry);
         ops.push({kind: 'purgeLocal', folder: toFolder, uid: entry.uid, entry});
-        ops.push({kind: 'deleteServer', folder, uid, msgid: msgid ?? null, approved: true});
+        ops.push({kind: 'deleteServer', folder, uid, msgid: fileId ?? null, approved: true});
         warnings.push(`${toFolder}: pending move of ${folder}/${uid} was already ` +
           `replayed on the server in "${served.folder}" — stale marker dropped, ` +
           `source uid deleted: ${entry.fileName}`);
         return;
       }
+      const dest = folders.get(toFolder);
       if (!noMoveServer) {
-        ops.push({kind: 'moveServer', folder, uid, entry, toFolder, msgid, ...extra});
+        // Local flag edits made on the marker while the move was pending
+        // (the interloper is a user-visible row) must reach the fresh
+        // destination uid — but a MOVE carries the SOURCE server flags, and
+        // the post-apply pairing stamps the fresh server row's flags onto
+        // the renamed file, which used to silently erase the delta. Push
+        // the reconcile to the source uid BEFORE the move so the server
+        // itself propagates it (the APPEND flavor below needs nothing — its
+        // upload carries the marker's full local flag set). The adoption
+        // path's rule applies: the local file is the freshest evidence this
+        // message has, so local flags win. Scoped runs never plan writes in
+        // dirs the user did not ask for.
+        const restricted = only != null && folder !== only;
+        const sFlags = diffFlags(dest?.server.get(Number(uid))?.flags ?? []);
+        const lFlags = diffFlags(entry.flags ?? []);
+        if (!restricted && !sameFlags(lFlags, sFlags)) {
+          ops.push({
+            kind: 'flagsServer',
+            folder,
+            uid: Number(uid),
+            add: lFlags.filter(f => !sFlags.includes(f)),
+            remove: sFlags.filter(f => !lFlags.includes(f))
+          });
+          emitLog('plan', `${folder}: uid ${uid} pending move carries local flag edits — pushed to the source before the MOVE`);
+        }
+        ops.push({kind: 'moveServer', folder, uid, entry, toFolder, msgid: fileId ?? null, ...extra});
+        return;
+      }
+      // fallback reconciliation gate (see the comment above): the retry may
+      // only append when nothing could have landed — no fresh uid, or fresh
+      // uids that are ALL identified and provably not this message
+      const fresh = dest && !dest.resync && !dest.localMissing
+        ? [...dest.server.keys()].filter(duid => !dest.last?.messages?.[duid])
+        : [];
+      const known = new Set(newIds.get(toFolder)?.values() ?? []);
+      const unidentified = fresh.filter(duid => !known.has(duid));
+      if (fresh.length && (unidentified.length || !fileId)) {
+        entry.claimed = true;
+        claimedInterlopers.add(entry);
+        warnings.push(
+          `${folder}: pending move to "${toFolder}" deferred — a previous append may have landed but ` +
+          (unidentified.length
+            ? `${unidentified.length} fresh destination uid(s) could not be identified this run`
+            : 'the marker has no identity to match against the fresh destination uid(s)') +
+          ` — retried on the next run: ${entry.fileName}`);
         return;
       }
       ops.push({
-        kind: 'moveServer', folder, uid, entry, toFolder, msgid,
+        kind: 'moveServer', folder, uid, entry, toFolder, msgid: fileId ?? null,
         flags: diffFlags(entry.flags ?? []),
         fallback: true, ...extra
       });
@@ -1439,10 +1500,20 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
      * A pending local move whose snapshot record is GONE while the server
      * still lists the source uid: the classifier would read the source uid
      * as brand-new mail (revert pull) and leave the moved file unclaimed.
-     * Verify the file's identity against the server's raw and, when it
+     * Verify the file's IDENTITY against the server copy and, when it
      * matches, replay the move as a server MOVE (the file is removed and
      * the canonical copy arrives with the post-apply pull) — the self-heal
      * for a snapshot that lost a uid to an earlier interrupted/garbled run.
+     * Identity proof, in order: the survey's ENVELOPE msgid for the source
+     * uid (fetched even for snapshot-lost rows — no raw download needed),
+     * else the mined raw's msgid (headerless mail's sha256-of-raw
+     * identity). Byte-size equality is deliberately NOT accepted: two
+     * different messages of the same size have moved the wrong mail and
+     * expunged the source before. Without a comparable identity the heal
+     * never fires — the uid takes the ordinary (non-destructive) pull, the
+     * marker is claimed so no sweep can plan it away, and a later run
+     * retries with fresh evidence. A PROVEN mismatch (the uid was reused
+     * by different mail) stays unclaimed for the orphan sweep to converge.
      * @returns {Promise<boolean>} true when the move was replayed (no pull
      *   op wanted for this uid); null lets the normal pull proceed.
      */
@@ -1454,20 +1525,36 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       const {folder: dst, entry} = hit;
       const raw = raws.get(`${name}/${uid}`) ?? null;
       const fileId = await localMsgid(entry);
+      const servedId = row?.msgid ?? null;
       let verified = false;
-      if (raw) {
-        verified = !!fileId && (await msgidOf(raw)) === fileId;
-      }
-      else {
-        // no mined raw (budget): fall back to size equality
-        const size = await store.fileSize(entry);
-        verified = row?.size != null && size != null && row.size === size;
-        if (verified) {
-          emitLog('plan', `${name}: uid ${uid} healed by size match (raw unavailable)`);
+      if (fileId) {
+        if (servedId) {
+          verified = servedId === fileId;
+          if (verified) {
+            emitLog('plan', `${name}: uid ${uid} healed by the survey's ENVELOPE msgid — no raw needed`);
+          }
+        }
+        else if (raw) {
+          verified = (await msgidOf(raw)) === fileId;
         }
       }
       if (!verified) {
-        warnings.push(`${name}: local file in "${dst}" claims uid ${uid} (from "${name}") but its content does not match the server copy — file kept: ${entry.fileName}`);
+        // an identity COULD be compared and disagrees: the marker holds
+        // different mail than the server uid (uid reuse) — leave it
+        // unclaimed so the orphan sweep converges the sole copy
+        if (fileId && (servedId || raw)) {
+          warnings.push(`${name}: local file in "${dst}" claims uid ${uid} (from "${name}") but its content does not match the server copy — file kept: ${entry.fileName}`);
+          return null;
+        }
+        // no identity was comparable (the marker is unreadable, or neither
+        // an ENVELOPE msgid nor the mined raw was available): the move is
+        // UNPROVABLE this run. Claim the marker so the orphan sweep cannot
+        // upload it behind the source uid's ordinary (non-destructive)
+        // pull — a later run retries the heal with fresh evidence, and a
+        // restored snapshot lets the stale-copy sweep purge it then.
+        entry.claimed = true;
+        claimedInterlopers.add(entry);
+        warnings.push(`${name}: local file in "${dst}" claims uid ${uid} (from "${name}") but the move cannot be proven by identity — file kept, the source copy is re-pulled: ${entry.fileName}`);
         return null;
       }
       const served = await msgidServedElsewhere(fileId, `${name}/${uid}`);

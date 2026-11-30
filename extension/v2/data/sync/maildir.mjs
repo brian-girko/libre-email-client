@@ -462,17 +462,29 @@ export async function clearResyncMarker(fs, accountPath, folder, delimiter = '/'
  * invisible in the logs.
  * @param {object} maildir from folderDir()
  * @param {string} folder folder name stamped onto entries
- * @returns {Promise<{messages: Map<number|null, Meta>, excluded: object[],
+ * @returns {Promise<{messages: Map<number|string, Meta>, excluded: object[],
  *   stranded: object[]}>}
- *   messages: uid (or null for surrogates) → entry; excluded: kept-but-
- *   untracked files with the reason (`duplicate-uid`); stranded: files
- *   seen in tmp/ only
+ *   messages: canonical files keyed by numeric uid, foreign-FMD5
+ *   pending-move markers keyed `f:<fmd5>/<uid>` (a marker's uid belongs to
+ *   its SOURCE folder's space, never the holding folder's — the two
+ *   namespaces never collide), surrogates under negative keys;
+ *   excluded: kept-but-untracked files with the reason (`duplicate-uid`,
+ *   only ever within one namespace); stranded: files seen in tmp/ only
  */
 export async function listLocal(fs, maildir, folder) {
   const out = new Map();
   const excluded = [];
   const stranded = [];
   let surrogate = 0;
+  // the holding folder's own FMD5 — the uid-space divider: a file stamped
+  // with a different folder's FMD5 is a pending-move marker whose numeric
+  // uid lives in the SOURCE folder's space, so it is keyed apart from
+  // canonical mail. Deduplicating everything by bare uid used to exile one
+  // of the two files as `duplicate-uid` when INBOX/5 moved into a folder
+  // that already held its own Work/5 — losing the pending move (purged as
+  // a local-born duplicate while the source read as a local deletion) or
+  // shadowing the canonical copy with the marker.
+  const own = md5hex(folder);
   for (const which of ['new', 'cur', 'tmp']) {
     const dirPath = maildir[which];
     let names;
@@ -527,7 +539,9 @@ export async function listLocal(fs, maildir, folder) {
         });
         continue;
       }
-      if (out.has(parsed.uid)) {
+      const foreign = parsed.fmd5 != null && parsed.fmd5 !== own;
+      const key = foreign ? `f:${parsed.fmd5}/${parsed.uid}` : parsed.uid;
+      if (out.has(key)) {
         // never leave a file invisible: the winner stays the earlier
         // entry (surrogates use negative keys, so no clash possible).
         // The loser keeps the FULL parsed identity — any later op on
@@ -541,7 +555,7 @@ export async function listLocal(fs, maildir, folder) {
         });
         continue;
       }
-      out.set(parsed.uid, {
+      out.set(key, {
         ...entry,
         uid: parsed.uid,
         unique: parsed.unique
@@ -927,9 +941,13 @@ export class MaildirStore {
     const entries = new Map();
     const untracked = [];
     const interlopers = [];
-    for (const [uid, entry] of messages) {
+    for (const entry of messages.values()) {
       if (entry.fmd5 === own) {
-        entries.set(uid, entry);
+        // canonical files are keyed by their numeric uid; foreign-FMD5
+        // markers keep their SOURCE folder's uid and ride the interlopers
+        // array — the two uid spaces never mix (a pending move of INBOX/5
+        // into a folder holding its own Work/5 must coexist with it)
+        entries.set(entry.uid, entry);
       }
       else if (entry.fmd5 == null) {
         untracked.push(entry);

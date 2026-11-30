@@ -23,6 +23,18 @@
 //    left on disk with the warning, which re-marked the dir dirty forever.
 //    It is now uploaded to the folder it sits in (append) so the move
 //    completes and the marker becomes resolvable.
+// 4. a pending-move marker and a canonical file can share a numeric uid
+//    (different uid spaces): the listing dedups per FMD5 namespace, the
+//    classifier plans the marker's move and never touches the canonical
+//    copy (scenario M1);
+// 5. flag edits on a pending marker are STOREd to the source uid BEFORE
+//    the MOVE, so the fresh destination uid inherits them and the pairing
+//    rename cannot erase the local delta (scenario M2);
+// 6. the lost-move heal verifies by IDENTITY only — the survey's ENVELOPE
+//    msgid when the raw is unavailable (M3), the ordinary pull when the
+//    move is unprovable (M4) — byte-size equality never authorizes the
+//    destructive replay; and a fallback append that cannot be proven
+//    either way DEFERS instead of re-appending a duplicate (M5).
 //
 // Pull-time routing (the `route` finder): a pulled INBOX message whose
 // first matching filter is a MOVE is written STRAIGHT into the destination
@@ -3551,6 +3563,321 @@ const emptyFolders = () => ({
     'an explicit gate lets the delete through');
   assert.equal(serverB.get('INBOX').rows.has(5), false,
     'the server copy is gone');
+}
+
+// ---- scenario M1: a pending-move marker and a canonical file with the ------
+// SAME numeric uid coexist — the listing dedups per uid space (source FMD5),
+// so Work's own uid 5 and an INBOX/5 marker in Work are BOTH tracked. The
+// plan must replay the marker's move and leave Work/5 completely alone (the
+// old shared-namespace dedup exiled one of the two as `duplicate-uid`:
+// the move was lost to a purge while the source read as a local deletion,
+// or the canonical copy was shadowed by the marker).
+{
+  const m5 = await idOf('m5');
+  const m9 = await idOf('m9');
+  const server = new Map([
+    ['INBOX', dirState(1000, 9, [[5, 'm5']])],
+    ['Work', dirState(2000, 11, [[5, 'm9']])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      'INBOX': {uidvalidity: 1000, uidnext: 9, messages: {
+        5: {msgid: m5, flags: []}
+      }},
+      'Work': {uidvalidity: 2000, uidnext: 11, messages: {
+        5: {msgid: m9, flags: []}
+      }}
+    }
+  };
+  const interloperName = makeFilename('INBOX', 5, [], {unique: 'u5', fmd5: md5hex('INBOX')});
+  const freshListings = () => new Map([
+    ['INBOX', listing([])],
+    ['Work', listing([
+      fileEntry('work5', 5, md5hex('Work'), rawOf('m9'))
+    ], [
+      fileEntry(interloperName, 5, md5hex('INBOX'), rawOf('m5'))
+    ])]
+  ]);
+
+  const dryStore = mockStore(snapshot, freshListings());
+  const dryEngine = createSync(mockMail(server), dryStore, {log: quietLog});
+  const {plan: dryPlan} = await dryEngine.plan();
+  assert.deepEqual(dryPlan.ops.map(o => o.kind), ['moveServer'],
+    'the marker\'s move is planned and NOTHING else: ' +
+    JSON.stringify(dryPlan.ops.map(describeOp)));
+
+  const store = mockStore(snapshot, freshListings());
+  const mail = mockMail(server);
+  const engine = createSync(mail, store, {log: quietLog});
+  const {summary} = await engine.run({dry: false});
+
+  assert.equal(summary.failed, 0, 'the run is clean');
+  assert.equal(summary.serverMoves, 1, 'the move replayed');
+  assert.equal(summary.keptLocalMoves, 1, 'the marker paired with the fresh uid');
+  assert.ok(server.get('Work').rows.has(5),
+    'Work\'s own uid 5 was never touched');
+  assert.ok(!server.get('INBOX').rows.has(5),
+    'the source uid left INBOX with the move');
+  const snap = store.saved[0];
+  assert.equal(snap.folders['Work'].messages[5].msgid, m9,
+    'the canonical Work/5 stays tracked');
+  assert.equal(snap.folders['Work'].messages[11].msgid, m5,
+    'the moved message arrived under its fresh uid');
+}
+
+// ---- scenario M2: local flag edits on a pending marker reach the -----------
+// destination. A marker read while its move was pending carries \\Seen in
+// its filename; a MOVE propagates the SOURCE server flags, and the pairing
+// stamps the fresh server row's flags onto the renamed file — the local
+// delta used to be erased there. The planner now STOREs the reconcile to
+// the source uid BEFORE the move, so the server itself propagates it.
+{
+  const m5 = await idOf('m5');
+  const server = new Map([
+    ['INBOX', dirState(1000, 9, [[5, 'm5']])],
+    ['Work', dirState(2000, 11, [])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      'INBOX': {uidvalidity: 1000, uidnext: 9, messages: {
+        5: {msgid: m5, flags: []}
+      }},
+      'Work': {uidvalidity: 2000, uidnext: 11, messages: {}}
+    }
+  };
+  const interloperName = makeFilename('INBOX', 5, ['\\Seen'], {unique: 'u5', fmd5: md5hex('INBOX')});
+  const freshListings = () => new Map([
+    ['INBOX', listing([])],
+    ['Work', listing([], [
+      fileEntry(interloperName, 5, md5hex('INBOX'), rawOf('m5'), ['\\Seen'])
+    ])]
+  ]);
+
+  const dryStore = mockStore(snapshot, freshListings());
+  const dryEngine = createSync(mockMail(server), dryStore, {log: quietLog});
+  const {plan: dryPlan} = await dryEngine.plan();
+  assert.deepEqual(dryPlan.ops.map(o => o.kind), ['flagsServer', 'moveServer'],
+    'the flag reconcile precedes the MOVE: ' +
+    JSON.stringify(dryPlan.ops.map(describeOp)));
+  assert.deepEqual(
+    {add: dryPlan.ops[0].add, remove: dryPlan.ops[0].remove},
+    {add: ['\\Seen'], remove: []},
+    'the marker\'s local \\Seen is pushed to the source uid');
+
+  const store = mockStore(snapshot, freshListings());
+  const mail = mockMail(server);
+  const engine = createSync(mail, store, {log: quietLog});
+  const {summary} = await engine.run({dry: false});
+
+  assert.equal(summary.failed, 0, 'the run is clean');
+  assert.deepEqual(mail.marks, [{folder: 'INBOX', uid: 5, add: ['\\Seen'], remove: []}],
+    'the STORE landed on the source uid before the MOVE');
+  assert.deepEqual(store.moves, [{
+    srcFolder: 'Work', dstFolder: 'Work', uid: 11, keepFmd5: false, flags: ['\\Seen']
+  }], 'the renamed copy carries the local flag edit, not the stale server flags');
+  assert.deepEqual(store.saved[0].folders['Work'].messages[11].flags, ['\\Seen'],
+    'the snapshot tracks the moved message as read');
+}
+
+// ---- scenario M3: the heal verifies by the survey's ENVELOPE msgid ---------
+// when the raw is unavailable (the mining fetch failed). Byte-size equality
+// used to authorize the destructive replay here — two different messages of
+// the same size moved the wrong mail and expunged the source.
+{
+  const m5 = await idOf('m5');
+  const server = new Map([
+    // the source row carries its ENVELOPE message-id — proof enough without
+    // any raw download
+    ['INBOX', {status: {folder: 'x', exists: 1, uidvalidity: 1000, uidnext: 9, highestModSeq: null},
+      rows: new Map([[5, {flags: [], subject: null, from: null, date: null,
+        size: rawOf('m5').length, messageId: m5}]]),
+      raws: new Map([[5, rawOf('m5')]])}],
+    ['Work', dirState(2000, 11, [])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      'INBOX': {uidvalidity: 1000, uidnext: 9, messages: {}},
+      'Work': {uidvalidity: 2000, uidnext: 11, messages: {}}
+    }
+  };
+  const interloperName = makeFilename('INBOX', 5, [], {unique: 'u5', fmd5: md5hex('INBOX')});
+  const listings = new Map([
+    ['INBOX', listing([])],
+    ['Work', listing([], [
+      fileEntry(interloperName, 5, md5hex('INBOX'), rawOf('m5'))
+    ])]
+  ]);
+
+  const store = mockStore(snapshot, listings);
+  const mail = mockMail(server);
+  // every raw fetch of INBOX fails (the mining budget's network shape):
+  // the raw is unavailable, the ENVELOPE identity is the only proof
+  mail.readMails = async () => { throw new Error('mock-net: mining fetch failed'); };
+  mail.readMail = async () => { throw new Error('mock-net: mining fetch failed'); };
+  const engine = createSync(mail, store, {log: quietLog});
+  const {summary} = await engine.run({dry: false});
+
+  assert.equal(summary.failed, 0, 'the run is clean');
+  assert.equal(summary.serverMoves, 1,
+    'the healed move replayed on the ENVELOPE identity — no size guess');
+  assert.equal(summary.keptLocalMoves, 1, 'the local copy was kept');
+  assert.ok(!server.get('INBOX').rows.has(5), 'the source uid was moved');
+  assert.ok(!store.removed.length, 'the marker was not purged behind the replay');
+}
+
+// ---- scenario M4: an unprovable heal stays non-destructive -----------------
+// No ENVELOPE msgid on the source row AND the mining fetch failed: the move
+// cannot be proven either way. The uid takes the ordinary pull (a revert
+// the evidence supports) and the marker is claimed but never planned away —
+// no blind size match may move the wrong mail, and the orphan sweep must
+// not upload the marker behind the pull either.
+{
+  const m5 = await idOf('m5');
+  const server = new Map([
+    ['INBOX', dirState(1000, 9, [[5, 'm5']])],
+    ['Work', dirState(2000, 11, [])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      'INBOX': {uidvalidity: 1000, uidnext: 9, messages: {}},
+      'Work': {uidvalidity: 2000, uidnext: 11, messages: {}}
+    }
+  };
+  const interloperName = makeFilename('INBOX', 5, [], {unique: 'u5', fmd5: md5hex('INBOX')});
+  const freshListings = () => new Map([
+    ['INBOX', listing([])],
+    ['Work', listing([], [
+      fileEntry(interloperName, 5, md5hex('INBOX'), rawOf('m5'))
+    ])]
+  ]);
+
+  const buildMail = () => {
+    const mail = mockMail(server);
+    let failLeft = 2;   // one mining readMails + one per-uid readMail retry
+    mail.readMails = async function (uids) {
+      if (failLeft > 0 && this.current === 'INBOX') {
+        failLeft--;
+        throw new Error('mock-net: mining fetch failed');
+      }
+      const dir = server.get(this.current);
+      return uids.map(uid => ({uid, raw: dir.raws.get(uid)}));
+    };
+    mail.readMail = async function (uid) {
+      if (failLeft > 0 && this.current === 'INBOX') {
+        failLeft--;
+        throw new Error('mock-net: mining fetch failed');
+      }
+      const dir = server.get(this.current);
+      return {uid, folder: this.current, size: dir.raws.get(uid).length, raw: dir.raws.get(uid)};
+    };
+    return mail;
+  };
+
+  const dryStore = mockStore(snapshot, freshListings());
+  const dryEngine = createSync(buildMail(), dryStore, {log: quietLog});
+  const {plan: dryPlan} = await dryEngine.plan();
+  assert.deepEqual(dryPlan.ops.map(o => o.kind), ['pull'],
+    'the unprovable heal degrades to the ordinary pull — no destructive op: ' +
+    JSON.stringify(dryPlan.ops.map(describeOp)));
+  assert.ok(dryPlan.warnings.some(w => w.includes('cannot be proven by identity')),
+    'the plan warns that the move was left unproven');
+  assert.ok(!dryPlan.warnings.some(w => w.includes('left unmatched')),
+    'the claimed marker never reaches the orphan sweep');
+
+  const store = mockStore(snapshot, freshListings());
+  const mail = buildMail();
+  const engine = createSync(mail, store, {log: quietLog});
+  const {summary} = await engine.run({dry: false});
+
+  assert.equal(summary.failed, 0, 'the run is clean');
+  assert.deepEqual(mail.uploads, [],
+    'the marker was never uploaded behind the pull');
+  assert.deepEqual(mail.moves, [], 'no MOVE was sent on a size guess');
+  assert.ok(server.get('INBOX').rows.has(5), 'the source uid was kept');
+  assert.equal(store.saved[0].folders['INBOX'].messages[5].msgid, m5,
+    'the re-pulled source copy restored the snapshot record');
+}
+
+// ---- scenario M5: a fallback append that cannot be proven never lands ------
+// A previous run's fallback APPEND hit the server (fresh uid 11) before the
+// run died; this run's mining fetch of that uid FAILS, so the blind-replay
+// guard has no identity to match. A retry would append ANOTHER destination
+// copy on every run — the move is deferred instead: the marker stays
+// claimed-but-unplanned, the fresh uid is pulled canonically, and the next
+// run re-mines and reconciles.
+{
+  const m5 = await idOf('m5');
+  const server = new Map([
+    ['INBOX', dirState(1000, 9, [[5, 'm5']])],
+    ['Work', dirState(2000, 12, [[11, 'm5']])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      'INBOX': {uidvalidity: 1000, uidnext: 9, messages: {
+        5: {msgid: m5, flags: []}
+      }},
+      'Work': {uidvalidity: 2000, uidnext: 11, messages: {}}
+    }
+  };
+  const interloperName = makeFilename('INBOX', 5, [], {unique: 'u5', fmd5: md5hex('INBOX')});
+  const freshListings = () => new Map([
+    ['INBOX', listing([])],
+    ['Work', listing([], [
+      fileEntry(interloperName, 5, md5hex('INBOX'), rawOf('m5'))
+    ])]
+  ]);
+
+  const buildMail = () => {
+    const mail = mockMail(server);
+    let failLeft = 2;   // one mining readMails + one per-uid readMail retry
+    mail.readMails = async function (uids) {
+      if (failLeft > 0 && this.current === 'Work') {
+        failLeft--;
+        throw new Error('mock-net: mining fetch failed');
+      }
+      const dir = server.get(this.current);
+      return uids.map(uid => ({uid, raw: dir.raws.get(uid)}));
+    };
+    mail.readMail = async function (uid) {
+      if (failLeft > 0 && this.current === 'Work') {
+        failLeft--;
+        throw new Error('mock-net: mining fetch failed');
+      }
+      const dir = server.get(this.current);
+      return {uid, folder: this.current, size: dir.raws.get(uid).length, raw: dir.raws.get(uid)};
+    };
+    return mail;
+  };
+
+  const dryStore = mockStore(snapshot, freshListings(), '/', false, {moveSupported: false});
+  const dryEngine = createSync(buildMail(), dryStore, {log: quietLog});
+  const {plan: dryPlan} = await dryEngine.plan();
+  assert.deepEqual(dryPlan.ops.map(o => o.kind), ['pull'],
+    'no upload op — the half-applied append is unprovable, the move defers: ' +
+    JSON.stringify(dryPlan.ops.map(describeOp)));
+  assert.ok(dryPlan.warnings.some(w => w.includes('deferred') &&
+      w.includes('could not be identified')),
+    'the deferral warns about the unidentified fresh uid');
+
+  const store = mockStore(snapshot, freshListings(), '/', false, {moveSupported: false});
+  const mail = buildMail();
+  const engine = createSync(mail, store, {log: quietLog});
+  const {summary} = await engine.run({dry: false});
+
+  assert.equal(summary.failed, 0, 'the run is clean');
+  assert.deepEqual(mail.uploads, [],
+    'the destination was NEVER uploaded to — no duplicate APPEND');
+  assert.deepEqual(mail.deletes, [],
+    'the source uid was not deleted behind an unproven move');
+  assert.ok(server.get('Work').rows.has(11),
+    'the landed copy stayed (its canonical pull keeps it tracked)');
+  assert.equal(store.removed.length, 0,
+    'the marker stayed on disk for the next run to reconcile');
 }
 
 console.log('sync.test: all scenarios pass');
