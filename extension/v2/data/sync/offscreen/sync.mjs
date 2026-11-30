@@ -778,6 +778,14 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
     async function surveyFolder(f) {
       const st = await select(f.name);
       const uidvalidity = Number(st?.uidvalidity || 0);
+      // A SELECT without UIDVALIDITY never completed (transport died
+      // mid-command, or a non-conforming server). The 0 epoch must never
+      // become folder state: against any real snapshot epoch it reads as an
+      // epoch change and would wipe the local mirror for a bogus resync.
+      // Abort the run — the scheduler retries on the next cadence.
+      if (!uidvalidity) {
+        throw new Error(`${f.name}: SELECT returned no UIDVALIDITY — survey aborted`);
+      }
       const uidnext = Number(st?.uidnext || 0);
       // SELECT's EXISTS: the live message count. Drives the empty-folder
       // skip below (no windows at all) and anchors the post-apply pass's
@@ -2858,6 +2866,12 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       selected = null;
       const st = await select(F.name);
       const uidvalidity = Number(st?.uidvalidity || 0);
+      // Same rule as the survey: an epoch-less SELECT never completed, and
+      // writing a 0 epoch here would corrupt the snapshot/store for the
+      // next run. Abort before anything is persisted.
+      if (!uidvalidity) {
+        throw new Error(`${F.name}: post-apply SELECT returned no UIDVALIDITY — run aborted`);
+      }
       const uidnext = Number(st?.uidnext || 0);
       // post-apply rows: derived from the survey + this run's ops when the
       // SELECT counters prove nobody else touched the folder (the common

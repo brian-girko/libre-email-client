@@ -3029,4 +3029,50 @@ const emptyFolders = () => ({
   assert.equal(server.get('Work').rows.size, 0);
 }
 
+// ---- scenario X: a transport-down SELECT must never drive a resync ---------
+// A disconnect mid-SELECT used to settle as a SUCCESSFUL empty mailbox
+// ({exists: 0, uidvalidity: 0, uidnext: 0} — the wasm core's defaults).
+// Surveyed against a real snapshot epoch, the 0 reads as an epoch change:
+// the run planned a resync (wipe + full re-pull of a healthy mirror) and
+// would have committed a 0 epoch into the snapshot. The survey now aborts
+// the run instead — nothing wiped, nothing committed, the scheduler
+// retries on the next cadence.
+{
+  const m7 = await idOf('m7');
+  const m8 = await idOf('m8');
+  const server = new Map([
+    ['INBOX', dirState(1000, 9, [[7, 'm7'], [8, 'm8']])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      INBOX: {uidvalidity: 1000, uidnext: 9, messages: {
+        7: {msgid: m7, flags: []}, 8: {msgid: m8, flags: []}
+      }}
+    }
+  };
+  const listings = new Map([
+    ['INBOX', listing([
+      fileEntry('f7', 7, md5hex('INBOX'), rawOf('m7')),
+      fileEntry('f8', 8, md5hex('INBOX'), rawOf('m8'))
+    ])]
+  ]);
+
+  const mail = mockMail(server);
+  // the transport died mid-SELECT: the facade's garbage defaults, not an
+  // error — exactly what a clean WS EOF used to produce
+  mail.readDir = async () => ({folder: 'x', exists: 0, uidvalidity: 0, uidnext: 0});
+  const store = mockStore(snapshot, listings);
+  const engine = createSync(mail, store, {log: quietLog});
+
+  await assert.rejects(() => engine.run({dry: false}),
+    /no UIDVALIDITY/);
+
+  // nothing wiped, nothing committed: the local files survive and no
+  // snapshot rewrite landed (a resync would have removed every message
+  // file and saved a 0-epoch snapshot)
+  assert.deepEqual(store.removed, [], 'no local file was removed');
+  assert.deepEqual(store.saved, [], 'no snapshot was committed');
+}
+
 console.log('sync.test: all scenarios pass');

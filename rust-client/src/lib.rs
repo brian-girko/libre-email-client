@@ -210,6 +210,16 @@ impl MailClient {
             },
             Err(e) => return Err(JsValue::from_str(&e.to_string())),
         };
+        // A completed tagged SELECT always carries the folder's UID epoch and
+        // next-uid (RFC 3501 §6.3.2). Their absence means the response was
+        // not actually complete — surfacing 0s here would look like an empty
+        // folder to the sync engine (uidvalidity 0 vs the snapshot's epoch
+        // reads as an epoch change and wipes the local mirror for a resync).
+        if m.uid_validity.is_none() || m.uid_next.is_none() {
+            return Err(JsValue::from_str(&format!(
+                "select: incomplete SELECT response for {mailbox} (missing UIDVALIDITY/UIDNEXT)"
+            )));
+        }
         let status = MailboxStatus {
             exists: m.exists,
             uidvalidity: m.uid_validity.unwrap_or(0),
@@ -253,6 +263,11 @@ impl MailClient {
         let mut out = Vec::new();
         while let Some(f) = stream.next().await {
             let f = f.map_err(|e| JsValue::from_str(&e.to_string()))?;
+            // A row without UID is unusable (sync keys everything by uid);
+            // skip it rather than emit a uid-0 garbage entry.
+            if f.uid.is_none() {
+                continue;
+            }
             let env = f.envelope();
             out.push(MsgSummary {
                 uid: f.uid.unwrap_or(0),
@@ -291,6 +306,11 @@ impl MailClient {
         let mut out = Vec::new();
         while let Some(f) = stream.next().await {
             let f = f.map_err(|e| JsValue::from_str(&e.to_string()))?;
+            // A row without UID is unusable; skip it rather than emit a
+            // uid-0 garbage entry.
+            if f.uid.is_none() {
+                continue;
+            }
             out.push(MsgFlags {
                 uid: f.uid.unwrap_or(0),
                 flags: f.flags().map(flag_to_string).collect(),
@@ -388,6 +408,11 @@ impl MailClient {
         let mut out = Vec::new();
         while let Some(f) = stream.next().await {
             let f = f.map_err(|e| JsValue::from_str(&e.to_string()))?;
+            // A row without UID is unusable; skip it rather than emit a
+            // uid-0 garbage entry.
+            if f.uid.is_none() {
+                continue;
+            }
             let env = f.envelope();
             let headers = f.header().map(parse_headers).unwrap_or_default();
             let hdr = |name: &str| header_value(&headers, name).map(str::to_string);
@@ -422,6 +447,11 @@ impl MailClient {
         let mut out = Vec::new();
         while let Some(f) = stream.next().await {
             let f = f.map_err(|e| JsValue::from_str(&e.to_string()))?;
+            // A row without UID is unusable; skip it rather than emit a
+            // uid-0 garbage entry.
+            if f.uid.is_none() {
+                continue;
+            }
             let env = f.envelope();
             let headers = f.header().map(parse_headers).unwrap_or_default();
             let hdr = |name: &str| header_value(&headers, name).map(str::to_string);

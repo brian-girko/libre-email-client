@@ -180,7 +180,17 @@ impl<R: Read + Write + Unpin> ImapStream<R> {
                         "bytes remaining in stream",
                     ))));
                 }
-                return Poll::Ready(None);
+                // A closed transport must never look like a successful,
+                // complete command response: the parsers treat the end of
+                // the item stream as normal completion and would resolve
+                // in-flight commands with default or partial results (an
+                // empty mailbox, a truncated fetch). Surface the disconnect
+                // as an error; `poll_next()` then sets `read_closed`, so the
+                // error is yielded once and the stream ends afterwards.
+                return Poll::Ready(Some(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "connection closed before the command completed",
+                ))));
             }
             this.buffer.extend_used(num_bytes_read);
             if let Some(response) = this.decode()? {
@@ -352,7 +362,9 @@ mod tests {
     use std::io::Write as _;
 
     /// Wrapper for a stream that
-    /// fails once on a first read.
+    /// optionally fails once on a first read
+    /// (`FailingStream::eof` skips the failure,
+    /// presenting a clean EOF right away).
     ///
     /// Writes are discarded.
     #[pin_project]
@@ -360,6 +372,7 @@ mod tests {
         #[pin]
         inner: &'static [u8],
         has_failed: bool,
+        fail_first_read: bool,
     }
 
     impl FailingStream {
@@ -367,6 +380,17 @@ mod tests {
             Self {
                 inner: buf,
                 has_failed: false,
+                fail_first_read: true,
+            }
+        }
+
+        /// A stream that ends with a clean EOF on the first read
+        /// (a transport disconnect without an error).
+        fn eof(buf: &'static [u8]) -> Self {
+            Self {
+                inner: buf,
+                has_failed: false,
+                fail_first_read: false,
             }
         }
     }
@@ -379,7 +403,7 @@ mod tests {
             buf: &mut tokio::io::ReadBuf<'_>,
         ) -> Poll<tokio::io::Result<()>> {
             let this = self.project();
-            if !*this.has_failed {
+            if *this.fail_first_read && !*this.has_failed {
                 *this.has_failed = true;
 
                 Poll::Ready(Err(std::io::Error::other("Failure")))
@@ -397,7 +421,7 @@ mod tests {
             buf: &mut [u8],
         ) -> Poll<async_std::io::Result<usize>> {
             let this = self.project();
-            if !*this.has_failed {
+            if *this.fail_first_read && !*this.has_failed {
                 *this.has_failed = true;
 
                 Poll::Ready(Err(std::io::Error::other("Failure")))
@@ -473,6 +497,28 @@ mod tests {
         assert!(imap_stream.next().await.unwrap().is_err());
 
         // IMAP stream should end even though underlying stream fails only once.
+        assert!(imap_stream.next().await.is_none());
+    }
+
+    /// Regression: a transport that closes *cleanly* (EOF, no error) must
+    /// surface as an error, never as a graceful end of the item stream —
+    /// the response parsers treat stream end as normal completion and would
+    /// resolve in-flight commands with default or partial results (an empty
+    /// mailbox, a truncated fetch) instead of a connection error.
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn test_imap_stream_clean_eof_is_error() {
+        use futures::StreamExt;
+
+        let mock_stream = FailingStream::eof(b"");
+        let mut imap_stream = ImapStream::new(mock_stream);
+
+        // First call: the clean EOF is reported as a connection error...
+        let item = imap_stream.next().await.unwrap();
+        let err = item.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+
+        // ...and the stream then ends (no infinite error loop).
         assert!(imap_stream.next().await.is_none());
     }
 

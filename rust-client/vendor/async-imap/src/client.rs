@@ -1590,8 +1590,12 @@ mod tests {
     async fn readline_eof() {
         let mock_stream = MockStream::default().with_eof();
         let mut client = mock_client!(mock_stream);
-        let res = client.read_response().await.unwrap();
-        assert!(res.is_none());
+        // A clean EOF mid-session is a transport disconnect, not a graceful
+        // end: the response parsers treat stream end as normal completion
+        // and would resolve in-flight commands with default/partial results
+        // instead of a connection error. It must surface as Err.
+        let err = client.read_response().await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
     }
 
     #[cfg_attr(feature = "runtime-tokio", tokio::test)]

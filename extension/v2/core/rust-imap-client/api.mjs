@@ -300,6 +300,13 @@ export async function createMailApi(cfg) {
         if (!client) throw new Error('not connected; call connect() first');
     };
 
+    // Set by socket close/error. Results that resolve afterwards are
+    // untrustworthy: once the transport is gone the wasm core can settle
+    // pending commands with garbage (e.g. an empty mailbox) instead of an
+    // error, so reads re-check liveness and surface a real connection error
+    // for the reconnect wrapper to act on. (Ported from the v1 facade.)
+    let transportDown = false;
+
     // The wasm MailClient is a single-owned Rust object: an in-flight async
     // call keeps it mutably borrowed (wasm-bindgen RefCell), so any
     // overlapping call panics with "recursive use of an object detected
@@ -308,10 +315,17 @@ export async function createMailApi(cfg) {
     // cross-feed each other's responses. Run every client call through this
     // FIFO chain; concurrent callers just queue up.
     let tail = Promise.resolve();
-    const clientCall = (name, ...args) => {
+    const clientCall = (name, args = [], {postCheck = true} = {}) => {
         const run = tail.then(() => {
             if (!client) throw new Error('not connected; call connect() first');
+            if (transportDown) throw new Error('io: transport closed');
             return client[name](...args).catch(rethrow);
+        }).then((value) => {
+            // Mutations opt out (postCheck: false) so an already-applied
+            // command is never re-run because the socket died right after
+            // its response.
+            if (postCheck && transportDown) throw new Error('io: transport closed');
+            return value;
         });
         tail = run.then(() => {}, () => {});
         return run;
@@ -399,8 +413,14 @@ export async function createMailApi(cfg) {
             }
             rx.push_bytes(toU8(ev.data));
         });
-        sock.addEventListener('close', () => rx.transport_closed());
-        sock.addEventListener('error', (e) => rx.transport_error(String(e?.message || e)));
+        sock.addEventListener('close', () => {
+            transportDown = true;
+            rx.transport_closed();
+        });
+        sock.addEventListener('error', (e) => {
+            transportDown = true;
+            rx.transport_error(String(e?.message || e));
+        });
         for (const chunk of pre) rx.push_bytes(chunk);
     }
 
@@ -444,7 +464,7 @@ export async function createMailApi(cfg) {
             assertConnected();
             const t0 = Date.now();
             try {
-                const s = await clientCall('select', name);
+                const s = await clientCall('select', [name]);
                 selected = name;
                 status = s;
                 const out = {
@@ -474,7 +494,7 @@ export async function createMailApi(cfg) {
             }
             const t0 = Date.now();
             try {
-                await clientCall('create_mailbox', name);
+                await clientCall('create_mailbox', [name], {postCheck: false});
                 log(`createDir(${JSON.stringify(name)}) (${Date.now() - t0}ms)`);
             } catch (e) {
                 log(`createDir(${JSON.stringify(name)}) FAILED after ${Date.now() - t0}ms: ${e.message}`);
@@ -490,7 +510,7 @@ export async function createMailApi(cfg) {
             }
             const t0 = Date.now();
             try {
-                await clientCall('delete_mailbox', name);
+                await clientCall('delete_mailbox', [name], {postCheck: false});
                 if (selected === name) {
                     selected = null;
                     status = null;
@@ -525,7 +545,7 @@ export async function createMailApi(cfg) {
             }
             const t0 = Date.now();
             try {
-                const rows = await clientCall('fetch_summaries', set);
+                const rows = await clientCall('fetch_summaries', [set]);
                 const out = rows
                     .map((m) => ({
                         uid: Number(m.uid),
@@ -566,7 +586,7 @@ export async function createMailApi(cfg) {
             const set = toUid != null ? `${fromUid}:${toUid}` : `${fromUid}`;
             const t0 = Date.now();
             try {
-                const rows = await clientCall('fetch_flags', set);
+                const rows = await clientCall('fetch_flags', [set]);
                 const out = rows
                     .map((m) => ({
                         uid: Number(m.uid),
@@ -589,7 +609,7 @@ export async function createMailApi(cfg) {
             }
             const t0 = Date.now();
             try {
-                const rows = await clientCall('fetch_threads', selected);
+                const rows = await clientCall('fetch_threads', [selected]);
                 const out = rows.map((t) => ({
                     uids: (Array.isArray(t.uids) ? t.uids : []).map(Number),
                     count: Number(t.count) || 0,
@@ -628,7 +648,7 @@ export async function createMailApi(cfg) {
                 if (!allFolders) {
                     const target = dir || selected;
                     if (!target) throw new Error('search: no dir given and none open');
-                    const rows = await clientCall('search_threads', target, criteria);
+                    const rows = await clientCall('search_threads', [target, criteria]);
                     const out = rows.map((t) => ({...t, dir: target}));
                     log(`search(${JSON.stringify(criteria)} in ${JSON.stringify(target)}) -> ${out.length} threads (${Date.now() - t0}ms)`);
                     return out;
@@ -640,7 +660,7 @@ export async function createMailApi(cfg) {
                 );
                 const merged = [];
                 for (const folder of folders) {
-                    const rows = await clientCall('search_threads', folder.name, criteria);
+                    const rows = await clientCall('search_threads', [folder.name, criteria]);
                     for (const t of rows) {
                         merged.push({...t, dir: folder.name});
                     }
@@ -660,7 +680,7 @@ export async function createMailApi(cfg) {
             const t0 = Date.now();
             const uidNum = Number(uid);
             try {
-                const raw = await clientCall('fetch_message', uidNum);
+                const raw = await clientCall('fetch_message', [uidNum]);
                 const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
                 log(`readFile(${uid}) -> ${bytes.length} bytes (${Date.now() - t0}ms)`);
                 return bytes;
@@ -682,7 +702,7 @@ export async function createMailApi(cfg) {
             }
             const t0 = Date.now();
             try {
-                await clientCall('store_flags', set, add, remove);
+                await clientCall('store_flags', [set, add, remove], {postCheck: false});
                 log(`setFlags(${set.length} uids +[${add}] -[${remove}]) (${Date.now() - t0}ms)`);
             } catch (e) {
                 log(`setFlags(${set.length} uids +[${add}] -[${remove}]) FAILED after ${Date.now() - t0}ms: ${e.message}`);
@@ -701,7 +721,7 @@ export async function createMailApi(cfg) {
             }
             const t0 = Date.now();
             try {
-                await clientCall('move_messages', set, mailbox);
+                await clientCall('move_messages', [set, mailbox], {postCheck: false});
                 log(`moveTo(${set.length} uids -> ${JSON.stringify(mailbox)}) (${Date.now() - t0}ms)`);
             } catch (e) {
                 log(`moveTo(${set.length} uids -> ${JSON.stringify(mailbox)}) FAILED after ${Date.now() - t0}ms: ${e.message}`);
@@ -719,12 +739,12 @@ export async function createMailApi(cfg) {
             }
             const t0 = Date.now();
             try {
-                await clientCall('store_flags', set, ['\\Deleted'], []);
+                await clientCall('store_flags', [set, ['\\Deleted'], []], {postCheck: false});
                 // True "delete now" needs the optional expunge_messages export
                 // (UID EXPUNGE, RFC 4315); cores without it keep the flag and
                 // let the server purge on its next expunge.
                 if (typeof client.expunge_messages === 'function') {
-                    await clientCall('expunge_messages', set);
+                    await clientCall('expunge_messages', [set], {postCheck: false});
                 }
                 else {
                     log(`deleteMessages(${set.length} uids): \\Deleted set; no expunge_messages export in this core build`);
@@ -753,7 +773,7 @@ export async function createMailApi(cfg) {
             const date = typeof internaldate === 'string' && internaldate.trim() ? internaldate.trim() : null;
             const t0 = Date.now();
             try {
-                await clientCall('upload_mail', dir, body, flagList, date);
+                await clientCall('upload_mail', [dir, body, flagList, date], {postCheck: false});
                 if (dir === selected && status) {
                     status = { ...status, exists: Number(status.exists) + 1, uidnext: Number(status.uidnext) + 1 };
                 }
@@ -771,7 +791,7 @@ export async function createMailApi(cfg) {
             const timeoutMs = Math.max(1000, opts?.timeoutMs ?? 20000);
             const t0 = Date.now();
             try {
-                const res = await clientCall('idle_once', selected, timeoutMs);
+                const res = await clientCall('idle_once', [selected, timeoutMs]);
                 const out = res?.raw != null ? { type: res.type, raw: res.raw } : { type: res.type };
                 log(`idle({timeoutMs:${timeoutMs}}) -> ${out.type} (${Date.now() - t0}ms)`);
                 return out;
@@ -784,7 +804,7 @@ export async function createMailApi(cfg) {
         async close() {
             log('close: logging out');
             try {
-                if (client) await clientCall('logout');
+                if (client) await clientCall('logout', [], {postCheck: false});
             } catch {
                 /* server may have already closed */
             }
