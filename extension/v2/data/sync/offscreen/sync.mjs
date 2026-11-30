@@ -481,16 +481,14 @@ export function createSync(mail, store, {account = null, log = console.log, onPr
   // files land, so a run that dies mid-chunk leaves files whose uids the
   // next run's classifier can recognize as its own leftovers — never as
   // locally-born mail to re-upload. Loaded once per plan (the apply side
-  // only appends); the commit prunes entries it resolved.
+  // only appends); the commit prunes entries it resolved. A damaged
+  // journal throws: failing the run is safer than losing the re-upload
+  // guard (the store falls back to the previous commit's .bak first — see
+  // pending-pulls.mjs).
   const pullOrphans = new Map();   // `${folder}/${uid}` → entry
   async function loadPendingPulls() {
     pullOrphans.clear();
-    let entries = [];
-    try {
-      entries = await store.loadPendingPulls();
-    }
-    catch {}
-    for (const e of entries) {
+    for (const e of await store.loadPendingPulls()) {
       if (e && typeof e.folder === 'string' && e.folder &&
           Number.isInteger(Number(e.uid)) && Number(e.uid) > 0) {
         pullOrphans.set(`${e.folder}/${Number(e.uid)}`, e);
@@ -499,35 +497,42 @@ export function createSync(mail, store, {account = null, log = console.log, onPr
   }
 
   /**
-   * Pending-pull journal records for uids whose files are ABOUT to land
-   * or adopt a fresh identity — the pull chunks, the post-apply arrivals,
-   * and the kept-copy renames (pairing, relocate) that stamp a file with
-   * a uid no snapshot record knows yet. A null uidvalidity is SKIPPED
-   * with a warning instead of journaled: the classifier's orphan match
-   * requires the folder's epoch, so an entry without it can never be
-   * recognized later — a record that cannot vouch is false comfort, and
-   * the warning keeps the degraded guard visible instead of silent.
+   * Persist the pending-pull journal records for uids whose files are
+   * ABOUT to land or adopt a fresh identity — the pull chunks, the
+   * post-apply arrivals, and the kept-copy renames (pairing, relocate)
+   * that stamp a file with a uid no snapshot record knows yet. Each
+   * entry carries the message's content identity ({uid, msgid}) when the
+   * raw is in hand, so the classifier's orphan match can verify a file's
+   * identity before purging it.
+   *
+   * FAILS CLOSED: the journal is what keeps an interrupted run's files
+   * from being re-uploaded as locally-born mail, so a record that cannot
+   * be persisted — or that could never be recognized later (a null
+   * uidvalidity cannot match the classifier's epoch check; a false-comfort
+   * record is as bad as a missing one) — must abort the affected ops
+   * BEFORE their files land. The failed-op accounting holds the snapshot
+   * back and the next run replays the diffs; landing unjournaled files
+   * would reopen exactly the re-upload bug the journal exists to prevent.
+   * @param {string} folder the folder whose UID space the uids belong to
+   *   (the SOURCE folder of a filter-routed landing included)
+   * @param {{uid: number, msgid?: string|null}[]} entries
+   * @param {number|null} uidvalidity the folder's SELECT epoch at pull time
    */
-  async function journalPulls(folder, uids, uidvalidity) {
-    if (!uids?.length) {
+  async function journalPulls(folder, entries, uidvalidity) {
+    if (!entries?.length) {
       return;
     }
     if (uidvalidity == null) {
-      emitLog('apply',
-        `pending-pull journal skipped for ${folder}: no uidvalidity — the orphan guard cannot vouch for ${uids.length} pull(s)`, 'warn');
-      return;
+      throw new Error(`pending-pull journal for ${folder}: no uidvalidity — ` +
+        `${entries.length} pull(s) could never be vouched, they must not land`);
     }
-    try {
-      await store.addPendingPulls(uids.map(uid => ({
-        folder,
-        uid: Number(uid),
-        uidvalidity,
-        at: new Date().toISOString()
-      })));
-    }
-    catch (e) {
-      emitLog('apply', `pending-pull journal write FAILED (${e?.message || e}) — pulls continue, the orphan guard degrades`, 'warn');
-    }
+    await store.addPendingPulls(entries.map(({uid, msgid = null}) => ({
+      folder,
+      uid: Number(uid),
+      uidvalidity,
+      msgid: msgid ?? null,
+      at: new Date().toISOString()
+    })));
   }
 
   async function select(name, {force = false} = {}) {
@@ -1011,8 +1016,16 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
      * `uidvalidity` overrides the lookup when the check runs against a
      * folder the survey knows under another key (the interloper sweep
      * checks the SOURCE folder's epoch).
+     *
+     * Content-identity check: a journaled msgid must match the file's own
+     * — an unrelated message now living under the same folder/UID name (a
+     * hand-dropped file, a name collision) is NOT this engine's leftover
+     * and must never be purged as an orphan; it falls through to the
+     * normal classification instead. A legacy entry without a msgid
+     * vouches by folder+uid+epoch alone, and an unreadable file keeps the
+     * orphan verdict (it could never be uploaded either way).
      */
-    function pulledOrphan(folder, entry, uidvalidity) {
+    async function pulledOrphan(folder, entry, uidvalidity) {
       const hit = pullOrphans.get(`${folder}/${Number(entry?.uid)}`);
       if (!hit) {
         return null;
@@ -1020,6 +1033,12 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       const vv = uidvalidity ?? folders.get(folder)?.uidvalidity ?? null;
       if (vv == null || hit.uidvalidity == null || Number(hit.uidvalidity) !== Number(vv)) {
         return null;
+      }
+      if (hit.msgid) {
+        const fileId = await localMsgid(entry);
+        if (fileId && fileId !== hit.msgid) {
+          return null;
+        }
       }
       return hit;
     }
@@ -1899,7 +1918,7 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
         // the local-born rule below would mistake the orphan for fresh
         // local mail and re-upload the deleted message. The journal wins:
         // the server's deletion stands, the orphan copy drops.
-        if (pulledOrphan(name, entry)) {
+        if (await pulledOrphan(name, entry)) {
           entry.claimed = true;
           ops.push({kind: 'purgeLocal', folder: name, uid: entry.uid ?? 0, entry});
           warnings.push(`${name}: "${entry.fileName}" is an uncommitted engine pull whose message the server deleted elsewhere — local copy dropped, never uploaded`);
@@ -1997,7 +2016,7 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       // gone everywhere because ANOTHER client deleted the mail in the
       // window — never upload the orphan; the server's deletion wins and
       // the stale copy drops
-      if (pulledOrphan(src, entry, folders.get(src)?.uidvalidity)) {
+      if (await pulledOrphan(src, entry, folders.get(src)?.uidvalidity)) {
         entry.claimed = true;
         claimedInterlopers.add(entry);
         ops.push({kind: 'purgeLocal', folder, uid: entry.uid, entry});
@@ -2310,6 +2329,15 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       emitLog('apply', `FAILED ${op.kind} ${op.folder}/${op.fileName ?? op.uid ?? '*'}: ${message}`, 'warn');
       onProgress?.({phase: 'apply', op: op.kind, folder: op.folder, done: ++done, total: ops.length});
     };
+    /** a local file's identity (cheap, local-only; null when unreadable) */
+    const localMsgidOf = async entry => {
+      try {
+        return await msgidOf(await store.readFile(entry));
+      }
+      catch {
+        return null;
+      }
+    };
     /**
      * Filter routing at landing time: the caller's `route` finder decides
      * a pulled INBOX message's destination while its raw bytes are still
@@ -2391,16 +2419,18 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
     };
 
     /** write one landed pull op (the narration is per chunk, see pullLine).
+     *  `mid` is the chunk's precomputed identity (the journal entry's
+     *  msgid and the skip bookkeeping share it); a null recomputes.
      *  Returns true when written, false when a tombstone skipped it (the
      *  skip is accounted here). */
-    const pullRow = async (op, raw) => {
+    const pullRow = async (op, raw, mid = null) => {
       const row = survey.folders.get(op.folder)?.server.get(op.uid);
       // tombstone re-check at WRITE time: the plan was built before the
       // user could purge — a deletion landing mid-run (the native
       // "save to disk" override purges originals exactly then) must not be
       // resurrected by this run's own pulls. A resync pull (`initial`)
       // cannot trust uids: identity by msgid only.
-      const mid = await msgidOf(raw);
+      mid = mid ?? await msgidOf(raw);
       const skip = () => {
         summary.skipped++;
         op.__counted = true;
@@ -2522,9 +2552,35 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
         // the journal is what keeps the next run from classifying them as
         // locally-born uploads (another client may have deleted the mail
         // on the server inside the window). Entries for uids whose fetch
-        // failed are harmless: no file, nothing to protect.
-        await journalPulls(folder, chunk.map(sop => Number(sop.uid)),
-          survey.folders.get(folder)?.uidvalidity ?? null);
+        // failed are harmless: no file, nothing to protect. FAILS CLOSED:
+        // a journal that cannot be persisted aborts the chunk before any
+        // file lands (the failed-op accounting holds the snapshot back) —
+        // an unjournaled landing is exactly the re-upload bug the journal
+        // exists to prevent, and a broken journal is broken for every
+        // later chunk too, so the folder's remaining chunks are skipped.
+        const ids = new Map();   // uid → msgid, from the raws in hand
+        for (const sop of chunk) {
+          const raw = sop.raw ?? landed.get(Number(sop.uid)) ?? null;
+          if (raw) {
+            ids.set(Number(sop.uid), await msgidOf(raw));
+          }
+        }
+        try {
+          await journalPulls(folder,
+            chunk.map(sop => ({uid: Number(sop.uid), msgid: ids.get(Number(sop.uid)) ?? null})),
+            survey.folders.get(folder)?.uidvalidity ?? null);
+        }
+        catch (e) {
+          if (fetchTimedOut(e)) {
+            throw e;
+          }
+          for (const sop of chunk) {
+            if (!sop.__counted) {
+              failedOp(sop, `pending-pull journal: ${e?.message || e}`);
+            }
+          }
+          return;   // land nothing this folder while the journal cannot vouch
+        }
         // the chunk-boundary reload above ran BEFORE this chunk's
         // fetches — a purge landing while the network was busy (the
         // fs-event watcher is the instant path; this is the catch-up)
@@ -2538,7 +2594,7 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
             if (!raw) {
               throw new Error(`${folder}/${sop.uid}: FETCH failed`);
             }
-            if (await pullRow(sop, raw)) {
+            if (await pullRow(sop, raw, ids.get(Number(sop.uid)) ?? null)) {
               counted(sop);
               pulled.push({uid: Number(sop.uid), bytes: raw.byteLength});
             }
@@ -2678,8 +2734,15 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
             // commit, so journal it before the rename: a run that dies in
             // between leaves the file under an unremembered uid, and a
             // third-party delete of the destination uid in that window
-            // must never re-upload the kept copy as locally-born mail
-            await journalPulls(op.toFolder, [Number(op.toUid)],
+            // must never re-upload the kept copy as locally-born mail.
+            // The journal entry carries the message's content identity
+            // (the op's known msgid, else the file's own) so the orphan
+            // match verifies the file before purging. FAILS CLOSED: a
+            // journal write failure fails the op — the file keeps its old
+            // identity and the next run re-plans, rather than adopting a
+            // fresh uid no record can vouch for.
+            await journalPulls(op.toFolder,
+              [{uid: Number(op.toUid), msgid: op.msgid ?? await localMsgidOf(op.entry)}],
               survey.folders.get(op.toFolder)?.uidvalidity ?? null);
             await store.moveMessage(op.folder, op.entry, op.toFolder, op.toUid);
             if (op.msgid) {
@@ -2923,8 +2986,12 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
           // run that dies between the rename and the commit leaves an
           // orphan the next run must recognize as this engine's own copy
           // (a third party deleting the destination uid in that window
-          // must never turn the kept copy into a locally-born re-upload)
-          await journalPulls(F.name, [Number(hit.uid)], F.uidvalidity ?? null);
+          // must never turn the kept copy into a locally-born re-upload).
+          // The entry carries the copy's content identity; a journal
+          // failure fails the keep (the fallback below drops the copy and
+          // the fresh uid is re-fetched as a journaled-or-failed arrival)
+          await journalPulls(F.name, [{uid: Number(hit.uid), msgid: id}],
+            F.uidvalidity ?? null);
           await store.moveMessage(F.name, m.entry, F.name, hit.uid,
             {flags: knownFlags(post.get(hit.uid)?.flags ?? [])});
         }
@@ -3147,8 +3214,12 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
                 }
                 else {
                   // journal the arrival before its file lands — a run that dies
-                  // right after leaves an orphan the journal must vouch
-                  await journalPulls(F.name, [Number(uid)], F.uidvalidity ?? null);
+                  // right after leaves an orphan the journal must vouch (the
+                  // entry carries the identity the orphan match verifies;
+                  // a journal failure throws into the catch below, the file
+                  // never lands and the commit guard holds the snapshot back)
+                  await journalPulls(F.name, [{uid: Number(uid), msgid: mid}],
+                    F.uidvalidity ?? null);
                   const written = await store.writeMessage(dest, uid, knownFlags(row.flags), raw,
                     dest === F.name ? {} : {fmd5: md5hex(F.name)});
                   await loadTombstones();

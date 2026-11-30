@@ -20,18 +20,21 @@ register('data:text/javascript,' + encodeURIComponent(`
 `), import.meta.url);
 const {MaildirStore} = await import('./maildir.mjs');
 
-// ---- a tiny in-memory fs facade (only readText/write are needed) -----------
+// ---- a tiny in-memory fs facade (readText/write/move/remove are needed) ----
 
 function memFs() {
   const files = new Map();
+  const notFound = () => {
+    const e = new Error('not found');
+    e.name = 'NotFoundError';
+    return e;
+  };
   return {
     files,
     reader: {
       async readText(path) {
         if (!files.has(path)) {
-          const e = new Error('not found');
-          e.name = 'NotFoundError';
-          throw e;
+          throw notFound();
         }
         return files.get(path);
       }
@@ -39,6 +42,16 @@ function memFs() {
     writer: {
       async write(path, text) {
         files.set(path, text);
+      },
+      async move(path, dest) {
+        if (!files.has(path)) {
+          throw notFound();
+        }
+        files.set(dest, files.get(path));
+        files.delete(path);
+      },
+      async remove(path) {
+        files.delete(path);
       }
     }
   };
@@ -46,13 +59,17 @@ function memFs() {
 
 const ACC = 'acc1';
 const path = `${ACC}/${FILE}`;
+const backupPath = `${ACC}/${FILE}.bak`;
 
 // ---- entry normalization ---------------------------------------------------
 
 {
-  // a valid entry survives
+  // a valid entry survives (msgid optional)
   const e = pendingPullEntry({folder: 'INBOX', uid: 7, uidvalidity: 1000, at: '2026-01-01T00:00:00Z'});
-  assert.deepEqual(e, {folder: 'INBOX', uid: 7, uidvalidity: 1000, at: '2026-01-01T00:00:00Z'});
+  assert.deepEqual(e, {folder: 'INBOX', uid: 7, uidvalidity: 1000, msgid: null, at: '2026-01-01T00:00:00Z'});
+  // a content identity passes through; junk msgids become null
+  assert.equal(pendingPullEntry({folder: 'INBOX', uid: 7, msgid: '<a@b>'}).msgid, '<a@b>');
+  assert.equal(pendingPullEntry({folder: 'INBOX', uid: 7, msgid: 42}).msgid, null);
   // junk shapes are dropped, never thrown
   assert.equal(pendingPullEntry(null), null);
   assert.equal(pendingPullEntry('x'), null);
@@ -63,20 +80,45 @@ const path = `${ACC}/${FILE}`;
   // uidvalidity/at may be missing → null, uid coerced from a numeric string;
   // a non-positive uidvalidity is stored as null (never matchable)
   assert.deepEqual(pendingPullEntry({folder: 'INBOX', uid: '9', uidvalidity: 0}),
-    {folder: 'INBOX', uid: 9, uidvalidity: null, at: null});
+    {folder: 'INBOX', uid: 9, uidvalidity: null, msgid: null, at: null});
   assert.equal(pullKey('INBOX', 9), 'INBOX/9');
 }
 
-// ---- load: missing and corrupt files read as empty -------------------------
+// ---- load: missing reads as empty, corruption FAILS CLOSED -----------------
 
 {
   const fs = memFs();
   assert.deepEqual(await loadPendingPulls(fs, ACC), []);
   fs.files.set(path, '{not json');
-  assert.deepEqual(await loadPendingPulls(fs, ACC), []);
+  await assert.rejects(() => loadPendingPulls(fs, ACC),
+    /invalid pending-pull journal/);
+  fs.files.set(path, JSON.stringify({version: 99, entries: []}));
+  await assert.rejects(() => loadPendingPulls(fs, ACC),
+    /invalid pending-pull journal/);
   fs.files.set(path, JSON.stringify({version: 1, entries: [{folder: 'INBOX', uid: 1}, 'junk']}));
   assert.deepEqual(await loadPendingPulls(fs, ACC),
-    [{folder: 'INBOX', uid: 1, uidvalidity: null, at: null}]);
+    [{folder: 'INBOX', uid: 1, uidvalidity: null, msgid: null, at: null}]);
+}
+
+// ---- load: recovery from the previous commit's backup ----------------------
+
+{
+  const fs = memFs();
+  const good = JSON.stringify({version: 1, entries: [
+    {folder: 'INBOX', uid: 4, uidvalidity: 1000, msgid: '<m4@x>', at: '2026-01-02T00:00:00Z'}
+  ]});
+  // a damaged live file heals from the backup
+  fs.files.set(path, '{torn');
+  fs.files.set(backupPath, good);
+  assert.equal((await loadPendingPulls(fs, ACC))[0].uid, 4);
+  // so does a live file LOST between the backup rotation and the rename
+  fs.files.delete(path);
+  assert.equal((await loadPendingPulls(fs, ACC))[0].uid, 4);
+  // both damaged → the sync fails closed
+  fs.files.set(path, '{torn');
+  fs.files.set(backupPath, '{also torn');
+  await assert.rejects(() => loadPendingPulls(fs, ACC),
+    /invalid pending-pull journal/);
 }
 
 // ---- MaildirStore.addPendingPulls: merge, dedupe, re-pull replaces ---------
@@ -86,7 +128,7 @@ const path = `${ACC}/${FILE}`;
   const store = new MaildirStore(fs, ACC);
   assert.equal(await store.addPendingPulls([
     {folder: 'INBOX', uid: 3, uidvalidity: 1000, at: '2026-01-01T00:00:00Z'},
-    {folder: 'Work', uid: 4, uidvalidity: 2000},
+    {folder: 'Work', uid: 4, uidvalidity: 2000, msgid: '<w4@x>'},
     {folder: null, uid: 5},                                           // invalid
     {folder: 'INBOX', uid: 99, uidvalidity: 1000}
   ]), 3);
@@ -103,10 +145,25 @@ const path = `${ACC}/${FILE}`;
   const inbox3 = list.find(e => pullKey(e.folder, e.uid) === 'INBOX/3');
   assert.equal(inbox3.uidvalidity, 3001);
   assert.equal(inbox3.at, '2026-02-01T00:00:00Z');
-  // the file on disk is the durable truth
+  // the file on disk is the durable truth, committed without leftovers
   const onDisk = JSON.parse(fs.files.get(path));
   assert.equal(onDisk.version, 1);
   assert.equal(onDisk.entries.length, 3);
+  assert.ok(![...fs.files.keys()].some(p => p.includes('.tmp-')),
+    'no temporary file survives a commit: ' + JSON.stringify([...fs.files.keys()]));
+  // the previous commit rode the backup rotation
+  assert.ok(fs.files.has(backupPath), 'a known-good backup is retained');
+}
+
+// ---- MaildirStore: a corrupt journal fails the store methods closed --------
+
+{
+  const fs = memFs();
+  fs.files.set(path, '{torn');
+  const store = new MaildirStore(fs, ACC);
+  await assert.rejects(() => store.loadPendingPulls());
+  await assert.rejects(() => store.addPendingPulls([{folder: 'INBOX', uid: 1}]));
+  await assert.rejects(() => store.clearPendingPulls());
 }
 
 // ---- MaildirStore.clearPendingPulls: predicate and full clear --------------
@@ -132,6 +189,20 @@ const path = `${ACC}/${FILE}`;
   assert.equal(await store.clearPendingPulls(), 2);
   assert.deepEqual(await store.loadPendingPulls(), []);
   assert.deepEqual(JSON.parse(fs.files.get(path)), {version: 1, entries: []});
+}
+
+// ---- serialized updates cannot lose one another's entries ------------------
+
+{
+  const fs = memFs();
+  const store = new MaildirStore(fs, ACC);
+  // two concurrent merges: both must land (the update is one transaction)
+  await Promise.all([
+    store.addPendingPulls([{folder: 'INBOX', uid: 1, uidvalidity: 1000}]),
+    store.addPendingPulls([{folder: 'Work', uid: 2, uidvalidity: 2000}])
+  ]);
+  const list = await store.loadPendingPulls();
+  assert.deepEqual(list.map(e => pullKey(e.folder, e.uid)).sort(), ['INBOX/1', 'Work/2']);
 }
 
 console.log('pending-pulls.test.mjs: all assertions passed');

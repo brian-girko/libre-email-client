@@ -239,8 +239,10 @@ function mockStore(snapshot, listings, delimiter = '/', failRenames = false, pre
         if (!folder || !Number.isInteger(uid) || uid <= 0) {
           continue;
         }
-        this.journalAdds.push({folder, uid, uidvalidity: raw.uidvalidity ?? null});
-        const entry = {folder, uid, uidvalidity: raw.uidvalidity ?? null, at: raw.at ?? null};
+        this.journalAdds.push({folder, uid, uidvalidity: raw.uidvalidity ?? null,
+          msgid: raw.msgid ?? null});
+        const entry = {folder, uid, uidvalidity: raw.uidvalidity ?? null, at: raw.at ?? null,
+          ...(typeof raw.msgid === 'string' && raw.msgid ? {msgid: raw.msgid} : {})};
         const i = journal.findIndex(e => e.folder === folder && Number(e.uid) === uid);
         if (i >= 0) {
           journal[i] = entry;
@@ -946,8 +948,9 @@ function dirState(uidvalidity, uidnext, rows, highestModSeq = null) {
 // DIFFERENT mail. The veto must miss and the classifier fall through to
 // the normal rules — the guard fails toward upload (keeping a possibly
 // stray copy), never toward silent local deletion. This is the discipline
-// the write side enforces too: a record without an epoch is skipped with a
-// warning instead of written inert (journalPulls).
+// the write side enforces too: a record without an epoch cannot be
+// journaled at all — journalPulls fails the affected ops closed instead
+// of writing inert entries (the files never land unvouchable).
 {
   const m5 = await idOf('m5');
   const m7 = await idOf('m7');
@@ -3878,6 +3881,139 @@ const emptyFolders = () => ({
     'the landed copy stayed (its canonical pull keeps it tracked)');
   assert.equal(store.removed.length, 0,
     'the marker stayed on disk for the next run to reconcile');
+}
+
+// ---- scenario P8: a journal write failure lands NOTHING (fail-closed) ------
+// The journal is what keeps an interrupted run's files from being re-uploaded
+// as locally-born mail, so a chunk whose journal record cannot be persisted
+// must abort BEFORE any file lands — the failed-op accounting holds the
+// snapshot back and the next run replays the diffs. (The pre-fix engine
+// logged a warning and landed the pulls anyway.)
+{
+  const m5 = await idOf('m5');
+  const server = new Map([
+    ['INBOX', dirState(1000, 9, [[5, 'm5']])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {INBOX: {uidvalidity: 1000, uidnext: 9, messages: {}}}
+  };
+  const listings = new Map([
+    ['INBOX', listing([])]
+  ]);
+  const store = mockStore(snapshot, listings);
+  store.addPendingPulls = async () => {
+    throw new Error('mock-fs: journal unwritable');
+  };
+  const mail = mockMail(server);
+  const engine = createSync(mail, store, {log: quietLog});
+  const {summary} = await engine.run({dry: false});
+  assert.equal(summary.failed, 1,
+    'the pull is accounted as failed: ' + JSON.stringify(summary));
+  assert.deepEqual(store.written, [],
+    'no message landed while the journal could not vouch: ' + JSON.stringify(store.written));
+  assert.deepEqual(store.saved, [],
+    'the snapshot stays uncommitted: ' + JSON.stringify(store.saved));
+  assert.ok(mail.fetches > 0, 'the failure came after the fetch (the journal gate is the last step before the write)');
+
+  // and the retry with a working journal replays the identical diff
+  const store2 = mockStore(snapshot, listings);
+  const engine2 = createSync(mockMail(server), store2, {log: quietLog});
+  const {summary: summary2} = await engine2.run({dry: false});
+  assert.equal(summary2.failed, 0, 'the next run with a working journal is clean');
+  assert.ok(store2.written.some(w => w.folder === 'INBOX' && w.uid === 5),
+    'the replayed pull lands');
+  assert.ok(store2.journalAdds.some(e => e.folder === 'INBOX' && e.uid === 5),
+    'the pull was journaled before landing');
+}
+
+// ---- scenario P9: a journaled identity keeps look-alike files safe ---------
+// The journal vouches a file by folder/uid/epoch — but an UNRELATED message
+// under the same folder/UID name (a hand-dropped file, a name collision) is
+// not the engine's leftover: with the entry's content identity recorded, the
+// orphan match must verify the file's identity before purging. A mismatch
+// falls through to the normal classification (a sole copy is uploaded —
+// it may be real local mail); a match still drops the orphan.
+{
+  const m5 = await idOf('m5');
+  const m7 = await idOf('m7');
+  const m9 = await idOf('m9');
+  const server = new Map([
+    ['INBOX', dirState(1000, 9, [[7, 'm7']])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      'INBOX': {uidvalidity: 1000, uidnext: 9, messages: {7: {msgid: m7, flags: []}}}
+    }
+  };
+  const listings = () => new Map([
+    ['INBOX', listing([
+      fileEntry('f5', 5, md5hex('INBOX'), rawOf('m9')),   // NOT the journaled mail
+      fileEntry('f7', 7, md5hex('INBOX'), rawOf('m7'))
+    ])]
+  ]);
+
+  // the entry carries the identity of the mail that WAS pulled (m5) — the
+  // file holds different content (m9): no orphan purge, normal classification
+  const journaled = [{folder: 'INBOX', uid: 5, uidvalidity: 1000, msgid: m5, at: '2026-11-21T00:00:00.000Z'}];
+  const engine = createSync(mockMail(server),
+    mockStore(snapshot, listings(), '/', false, {}, journaled), {log: quietLog});
+  const {plan} = await engine.plan();
+  assert.deepEqual(plan.ops.map(o => o.kind), ['append'],
+    'a different message under a journaled uid is never purged as an orphan: ' +
+    JSON.stringify(plan.ops.map(describeOp)));
+  assert.equal(plan.ops[0].entry?.uid, 5);
+  assert.ok(!plan.warnings.some(w => w.includes('uncommitted engine pull')),
+    'no orphan warning for the identity mismatch: ' + JSON.stringify(plan.warnings));
+
+  // the same file WITH a matching journaled identity still drops as an orphan
+  const matching = [{folder: 'INBOX', uid: 5, uidvalidity: 1000, msgid: m9, at: '2026-11-21T00:00:00.000Z'}];
+  const engine2 = createSync(mockMail(server),
+    mockStore(snapshot, listings(), '/', false, {}, matching), {log: quietLog});
+  const {plan: plan2} = await engine2.plan();
+  assert.deepEqual(plan2.ops.map(o => o.kind), ['purgeLocal'],
+    'a matching identity still vouches the orphan: ' + JSON.stringify(plan2.ops.map(describeOp)));
+  assert.ok(plan2.warnings.some(w => w.includes('uncommitted engine pull')),
+    'the orphan warning is narrated');
+
+  // a LEGACY entry (no msgid — an older journal) keeps the uid+epoch vouch
+  const legacy = [{folder: 'INBOX', uid: 5, uidvalidity: 1000, at: '2026-11-21T00:00:00.000Z'}];
+  const engine3 = createSync(mockMail(server),
+    mockStore(snapshot, listings(), '/', false, {}, legacy), {log: quietLog});
+  const {plan: plan3} = await engine3.plan();
+  assert.deepEqual(plan3.ops.map(o => o.kind), ['purgeLocal'],
+    'a legacy entry without an identity still vouches by folder/uid/epoch: ' +
+    JSON.stringify(plan3.ops.map(describeOp)));
+}
+
+// ---- scenario P10: journal entries carry the content identity --------------
+// The pull-side journal write stamps each uid with its message's identity
+// (computed from the raw in hand, shared with the landing write — no double
+// parse), so the next run's orphan match can verify what it purges.
+{
+  const m5 = await idOf('m5');
+  const m7 = await idOf('m7');
+  const server = new Map([
+    ['INBOX', dirState(1000, 9, [[5, 'm5'], [7, 'm7']])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {INBOX: {uidvalidity: 1000, uidnext: 9, messages: {7: {msgid: m7, flags: []}}}}
+  };
+  const listings = new Map([
+    ['INBOX', listing([])]
+  ]);
+  const store = mockStore(snapshot, listings);
+  const engine = createSync(mockMail(server), store, {log: quietLog});
+  const {summary} = await engine.run({dry: false});
+  assert.equal(summary.failed, 0, 'the run is clean');
+  const add = store.journalAdds.find(e => e.folder === 'INBOX' && e.uid === 5);
+  assert.ok(add, 'the pull was journaled: ' + JSON.stringify(store.journalAdds));
+  assert.equal(add.msgid, m5,
+    'the journal entry carries the pulled message\'s content identity: ' + JSON.stringify(add));
+  assert.equal(store.journal.length, 0,
+    'the committed run spent its entries (uid 5 is tracked by K now)');
 }
 
 console.log('sync.test: all scenarios pass');

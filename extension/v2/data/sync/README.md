@@ -703,9 +703,14 @@ rule mistakes for mail that originated here, re-uploading the deleted
 message (the reported "the offline client pushed deleted emails back to
 the server" bug). The journal closes that window: BEFORE each pull chunk's
 files land (and before every post-apply arrival write) the engine records
-`{folder, uid, uidvalidity}` — the folder keyed is the one whose UID space
+`{folder, uid, uidvalidity, msgid}` — the folder keyed is the one whose
+UID space
 the uid belongs to, a filter-routed landing included — so a crashed run can
-never leave an unremembered file behind. Kept-copy renames journal too:
+never leave an unremembered file behind. `msgid` is the pulled message's
+content identity: the classifier's orphan match verifies a file's identity
+against it before purging, so an unrelated replacement under the same
+folder/UID name is never deleted as an orphan (legacy entries without one
+vouch by folder+uid+uidvalidity alone). Kept-copy renames journal too:
 the post-apply pairing of a replayed server MOVE and the `relocate` op
 (a move another client did server-side) both stamp a local file with the
 destination's FRESH uid, which no snapshot record knows until the commit —
@@ -713,10 +718,12 @@ the fresh uid is journaled BEFORE the file adopts it, so a run that dies
 between the rename and the commit leaves an orphan the next run still
 recognizes as its own (a third party deleting the destination uid inside
 that window must never turn the kept copy into a locally-born re-upload).
-A record whose folder has no uidvalidity is SKIPPED with a warning
-instead of written: the orphan match requires the epoch, so an entry
-without it could never vouch — false comfort, made visible instead of
-silent. The classifier consults it before
+The journal write is the durability boundary and FAILS CLOSED: a record
+that cannot be persisted aborts the affected ops before their files land
+(the failed-op accounting holds the snapshot back, and the next run
+replays the diffs), and a record without an epoch — which the orphan
+match could never recognize — fails the same way instead of being written
+inert. The classifier consults it before
 any local-born APPEND: a journaled file whose uid left both the server and
 the snapshot is an uncommitted engine pull the server deleted elsewhere —
 the orphan copy drops with a warning (`uncommitted engine pull`), never
@@ -729,6 +736,28 @@ have been (re)written this run AND the committed snapshot must now track
 the uid; a scoped run's unsurveyed dirs keep their entries, and so does a
 uid a third party expunged mid-run (its file is on disk with no snapshot
 record — dropping the entry would let the next run resurrect the mail).
+
+Journal updates are serialized per account (Web Locks, with an in-process
+fallback) and committed through a same-directory temporary file plus
+rename; the previous commit is retained as a known-good backup
+(`.pending-pulls.json.bak`). A missing file is an empty journal; a
+damaged live file is recovered from the backup, and a journal that is
+neither readable nor recoverable fails the sync closed — an empty journal
+at exactly the wrong moment is how deleted mail gets re-uploaded.
+
+**Snapshot durability (`.sync-state.json`):** the snapshot is the last
+KNOWN-GOOD view, and empty K is the most dangerous reading of it — with K
+= {} the classifier reads every locally stored mail the server no longer
+lists as local-born and re-uploads it. So: commits go through a
+same-directory temporary file plus rename (readers never see a partial
+document), the previous commit is retained as `.sync-state.json.bak`,
+loads are serialized per account (Web Locks, with an in-process
+fallback), and a damaged or lost live file is recovered from the backup —
+a stale snapshot is always safe (the next run re-detects the diffs it
+spans), a silently empty one is not. A file that is neither readable nor
+recoverable fails the sync closed. A missing pair of files is a first
+sync's clean start, and a well-formed snapshot of another schema version
+(the v1 → v2 flat-layout migration) stays the documented fresh start.
 
 **Mining & volume, visibly:** after the survey, the plan records the
 identity of every uid the snapshot does not know — for cross-folder move

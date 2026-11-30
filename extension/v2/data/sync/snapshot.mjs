@@ -8,6 +8,19 @@
 // The file is rewritten ONLY at the end of a fully successful apply, so a
 // crashed or interrupted run simply re-detects the same diffs next time.
 //
+// Durability: an empty snapshot is dangerous — with K = {} the classifier
+// reads every locally-stored mail the server no longer lists as local-born
+// and re-uploads it (the "deleted mail returns" bug), so a damaged file
+// must never degrade to empty. Writes commit through a same-directory
+// temporary file plus rename (readers never see a partial document), the
+// previous commit is retained as a known-good backup
+// (.sync-state.json.bak) and consulted when the live file is damaged, and
+// updates are serialized per account (Web Locks, with an in-process
+// fallback). A missing file is the clean start of a first sync; a file
+// that is neither readable nor recoverable from the backup fails the sync
+// closed. A WELL-FORMED snapshot of another schema version stays the
+// documented fresh start (see the version 2 note below).
+//
 // version 2: flat maildir layout ("Archive.Test" instead of the nested
 // "Archive/Test" tree). A version-1 snapshot is treated as unreadable — the
 // next sync starts from empty "K" and re-pulls; the stale nested directory
@@ -19,7 +32,9 @@
 import PostalMime from '/core/parser/postal-mime.mjs';
 
 const STATE_FILE = '.sync-state.json';
+const BACKUP_FILE = '.sync-state.json.bak';
 const SNAPSHOT_VERSION = 2;
+const localQueues = new Map();
 
 export function emptySnapshot() {
   return {
@@ -29,29 +44,142 @@ export function emptySnapshot() {
   };
 }
 
+function isMissing(error) {
+  return error?.name === 'NotFoundError' ||
+    /not found|no such file|\bENOENT\b/i.test(String(error?.message ?? error));
+}
+
+/** Web Locks are shared by extension pages; the promise queue is the
+ *  fallback for tests and hosts without the API. */
+function withSnapshotLock(accountPath, fn) {
+  const name = `libre-email-v2:snapshot:${accountPath}`;
+  if (globalThis.navigator?.locks?.request) {
+    return globalThis.navigator.locks.request(name, fn);
+  }
+  const previous = localQueues.get(accountPath) ?? Promise.resolve();
+  const run = previous.catch(() => {}).then(fn);
+  const tail = run.catch(() => {});
+  localQueues.set(accountPath, tail);
+  return run.finally(() => {
+    if (localQueues.get(accountPath) === tail) {
+      localQueues.delete(accountPath);
+    }
+  });
+}
+
+/**
+ * Parse + validate one snapshot file's text.
+ * @returns {object|null} the snapshot, or null for a WELL-FORMED file of
+ *   another schema version (the documented fresh-start migration)
+ * @throws when the text is not JSON or the document is malformed
+ */
+function parseSnapshot(text, path) {
+  let snap;
+  try {
+    snap = JSON.parse(text);
+  }
+  catch (error) {
+    throw new Error(`invalid snapshot file ${path}: ${error?.message || error}`);
+  }
+  if (snap && typeof snap === 'object' && !Array.isArray(snap) &&
+      typeof snap.version === 'number' && snap.version !== SNAPSHOT_VERSION) {
+    return null;   // e.g. the v1 → v2 flat-layout migration: fresh start
+  }
+  if (!snap || typeof snap !== 'object' || Array.isArray(snap) ||
+      !snap.folders || typeof snap.folders !== 'object' || Array.isArray(snap.folders)) {
+    throw new Error(`invalid snapshot file ${path}`);
+  }
+  return snap;
+}
+
 /**
  * The account's last-known-good server view, read through the fs gateway
- * (core/fs.mjs). Missing/corrupt → emptySnapshot().
+ * (core/fs.mjs). A damaged or absent live file is recovered from the
+ * previous commit's backup — an absent live file is either a first sync's
+ * clean start or a crash between the backup rotation and the rename (the
+ * backup decides); a stale snapshot is always safe (the next run
+ * re-detects the diffs it spans), a silently empty one is not (K = {}
+ * re-uploads mail the server deleted). A live file that is neither
+ * readable nor recoverable from the backup throws, so a sync fails closed
+ * instead of mistaking the loss of K for "no mail known". A WELL-FORMED
+ * snapshot of another schema version stays the documented fresh start
+ * (see the version 2 note above).
  * @param {object} fs an fs gateway facade (prepare()'s {reader, writer})
  * @param {string} accountPath the account dir, root-relative
  */
 export async function loadSnapshot(fs, accountPath) {
-  try {
-    const text = await fs.reader.readText(accountPath + '/' + STATE_FILE);
-    const snap = JSON.parse(text);
-    if (snap && snap.version === SNAPSHOT_VERSION && typeof snap.folders === 'object') {
+  return withSnapshotLock(accountPath, async () => {
+    let snap = null;        // a parsed, valid snapshot
+    let freshStart = false; // well-formed, wrong version → documented reset
+    let damaged = null;     // the live file's read/parse error
+    try {
+      snap = parseSnapshot(
+        await fs.reader.readText(accountPath + '/' + STATE_FILE),
+        accountPath + '/' + STATE_FILE);
+      if (snap === null) {
+        freshStart = true;
+      }
+    }
+    catch (error) {
+      if (!isMissing(error)) {
+        damaged = error;
+      }
+    }
+    if (snap !== null) {
       return snap;
     }
-  }
-  catch {}
-  return emptySnapshot();
+    if (freshStart) {
+      return emptySnapshot();
+    }
+    try {
+      const backup = parseSnapshot(
+        await fs.reader.readText(accountPath + '/' + BACKUP_FILE),
+        accountPath + '/' + BACKUP_FILE);
+      if (backup !== null) {
+        return backup;   // the next successful save heals the live file
+      }
+    }
+    catch {}
+    if (damaged) {
+      throw damaged;
+    }
+    return emptySnapshot();   // neither file exists — a first sync
+  });
 }
 
-/** complete rewrite of the account's .sync-state.json ('change' event) */
+/**
+ * Atomic full rewrite of the account's .sync-state.json ('change' event):
+ * the new content is written to a same-directory temporary file, the
+ * previous commit is rotated to .sync-state.json.bak (the known-good
+ * fallback of a later damaged load), then the temp is renamed over the
+ * live file — if that rename fails, the backup holds the last-known-good
+ * view. Serialized per account.
+ */
 export async function saveSnapshot(fs, accountPath, snap) {
   snap.lastSyncAt = new Date().toISOString();
   snap.version = SNAPSHOT_VERSION;
-  await fs.writer.write(accountPath + '/' + STATE_FILE, JSON.stringify(snap, null, 1));
+  return withSnapshotLock(accountPath, () => writeSnapshotFile(fs, accountPath, snap));
+}
+
+async function writeSnapshotFile(fs, accountPath, snap) {
+  const target = accountPath + '/' + STATE_FILE;
+  const temp = `${target}.tmp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  try {
+    await fs.writer.write(temp, JSON.stringify(snap, null, 1), {quiet: true});
+    try {
+      await fs.writer.move(target, accountPath + '/' + BACKUP_FILE, {quiet: true});
+    }
+    catch (error) {
+      if (!isMissing(error)) {
+        throw error;
+      }
+    }
+    await fs.writer.move(temp, target, {quiet: true});
+  }
+  catch (error) {
+    try { await fs.writer.remove(temp, {quiet: true}); } catch {}
+    throw error;
+  }
 }
 
 export function folderState(snap, folder) {
