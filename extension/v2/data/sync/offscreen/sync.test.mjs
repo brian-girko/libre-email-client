@@ -3222,4 +3222,125 @@ const emptyFolders = () => ({
   assert.deepEqual(store.saved, [], 'no snapshot was committed');
 }
 
+// ---- scenario X2: a failed arrival post-pull must abort the commit ---------
+// The post-apply pass re-fetches uids that appeared on the server during the
+// run (here: the canonical post-pull of an uploaded copy). An ordinary FETCH
+// failure used to count as `skipped` ONLY — the uid still entered the
+// committed snapshot, and the next run classified the never-downloaded
+// message as a local deletion and planned deleteServer: mail expunged that
+// never reached disk. The failure now counts as failed and the commit guard
+// holds the old snapshot back.
+{
+  const m9 = await idOf('m9');
+  const m20 = await idOf('m20');
+  const server = new Map([
+    ['INBOX', dirState(1000, 10, [[9, 'm9']])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      'INBOX': {uidvalidity: 1000, uidnext: 10, messages: {
+        9: {msgid: m9, flags: []}
+      }}
+    }
+  };
+  const dupName = makeFilename('INBOX', 9, [], {unique: 'dup2', fmd5: md5hex('INBOX')});
+  const loser = fileEntry(dupName, 9, md5hex('INBOX'), rawOf('m20'));
+  const listings = new Map([
+    ['INBOX', listing([fileEntry('f9', 9, md5hex('INBOX'), rawOf('m9'))])]
+  ]);
+  listings.get('INBOX').excluded.push(loser);
+
+  const logs = [];
+  const mail = mockMail(server);
+  const realReadMail = mail.readMail.bind(mail);
+  mail.readMail = async uid => {
+    if (Number(uid) === 10) {
+      throw new Error('mock-fetch: connection reset');
+    }
+    return realReadMail(uid);
+  };
+  const store = mockStore(snapshot, listings);
+  const engine = createSync(mail, store, {log: l => logs.push(l)});
+  const {summary} = await engine.run({dry: false});
+
+  assert.equal(summary.failed, 1, 'the failed post-pull counts as failed');
+  assert.equal(summary.skipped, 1, 'the failed post-pull is also skipped (failedOp convention)');
+  assert.deepEqual(store.saved, [], 'the snapshot was NOT committed');
+  assert.deepEqual(store.written, [],
+    'the message never landed locally: ' + JSON.stringify(store.written));
+  assert.ok(logs.some(l => l.cls === 'warn' && l.content.includes('FAILED INBOX/10 post-pull')),
+    'the failure is warned');
+  assert.ok(logs.some(l => l.cls === 'warn' && l.content.includes('SNAPSHOT NOT COMMITTED')),
+    'the commit guard narrates the held-back snapshot');
+
+  // the NEXT run (no injection) re-detects the diff and pulls honestly —
+  // nothing was expunged and the message reaches disk
+  const mail2 = mockMail(server);
+  const store2 = mockStore(snapshot, listings);
+  const engine2 = createSync(mail2, store2, {log: quietLog});
+  const summary2 = (await engine2.run({dry: false})).summary;
+  assert.equal(summary2.failed, 0, 'the follow-up run is clean');
+  assert.equal(summary2.serverDeletes, 0, 'no deleteServer was planned');
+  assert.equal(store2.saved.length, 1, 'the follow-up run committed');
+  const msgs = store2.saved[0].folders.INBOX.messages;
+  assert.equal(msgs['10']?.msgid, m20,
+    'the message the failed run never downloaded is pulled, not deleted');
+}
+
+// ---- scenario X3: a mid-run UIDVALIDITY change must abort before persisting -
+// The post-apply SELECT used to validate only that UIDVALIDITY is nonzero.
+// If the mailbox is rebuilt mid-run (epoch changes), postRows folds the
+// SURVEY epoch's rows and the pairing/tombstones/journal all speak the old
+// epoch — committing a snapshot under the NEW epoch while every uid names a
+// DIFFERENT message. The run now aborts before deriving or saving anything.
+{
+  const m5 = await idOf('m5');
+  const server = new Map([
+    ['INBOX', dirState(1000, 6, [[5, 'm5']])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      'INBOX': {uidvalidity: 1000, uidnext: 6, messages: {
+        5: {msgid: m5, flags: []}
+      }}
+    }
+  };
+  const listings = new Map([
+    ['INBOX', listing([fileEntry('f5', 5, md5hex('INBOX'), rawOf('m5'))])]
+  ]);
+
+  const mail = mockMail(server);
+  // the survey SELECT is the first readDir; the post-apply SELECT is the
+  // second (one folder, nothing else calls readDir) — the epoch moved
+  // between them
+  let dirs = 0;
+  const realReadDir = mail.readDir.bind(mail);
+  mail.readDir = async name => {
+    const st = await realReadDir(name);
+    if (++dirs === 2) {
+      return {...st, uidvalidity: 2000};
+    }
+    return st;
+  };
+  const store = mockStore(snapshot, listings);
+  const epochs = [];
+  store.writeUidValidity = async (name, v) => { epochs.push([name, Number(v)]); };
+  const engine = createSync(mail, store, {log: quietLog});
+
+  await assert.rejects(() => engine.run({dry: false}),
+    /post-apply UIDVALIDITY changed mid-run/);
+
+  assert.deepEqual(store.saved, [], 'no snapshot was committed');
+  assert.deepEqual(epochs, [],
+    'the wrong epoch never reached the uidvalidity store: ' + JSON.stringify(epochs));
+  assert.deepEqual(store.removed, [], 'no resync wiped the local files');
+
+  // a clean run against the REAL epoch still works — nothing was corrupted
+  const engine2 = createSync(mockMail(server), mockStore(snapshot, listings), {log: quietLog});
+  const {summary} = await engine2.run({dry: false});
+  assert.equal(summary.failed, 0, 'the follow-up run is clean');
+}
+
 console.log('sync.test: all scenarios pass');

@@ -2952,6 +2952,18 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       if (!uidvalidity) {
         throw new Error(`${F.name}: post-apply SELECT returned no UIDVALIDITY — run aborted`);
       }
+      // The epoch must not move under the run: postRows folds the SURVEY
+      // epoch's rows (F.server) with this run's ops, and the pairing, the
+      // tombstone view and the journal entries all speak the survey epoch
+      // too. A changed UIDVALIDITY (mailbox rebuilt mid-run) means the uids
+      // being committed name DIFFERENT messages — deriving or saving any row
+      // would corrupt the snapshot for the next run. Abort: nothing below
+      // has persisted anything yet, and the next run's survey sees the new
+      // epoch and resyncs honestly.
+      if (F.uidvalidity && uidvalidity !== F.uidvalidity) {
+        throw new Error(
+          `${F.name}: post-apply UIDVALIDITY changed mid-run (${F.uidvalidity} → ${uidvalidity}) — run aborted`);
+      }
       const uidnext = Number(st?.uidnext || 0);
       // post-apply rows: derived from the survey + this run's ops when the
       // SELECT counters prove nobody else touched the folder (the common
@@ -3024,13 +3036,10 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
                   await loadTombstones();
                   if (tombFor(F.name, uid, mid, {byUid: !F.resync})) {
                     if (written?.path) {
-                      try {
-                        await store.removeMessage({fileName: written.fileName, path: written.path});
-                      }
-                      catch (error) {
-                        summary.failed++;
-                        throw error;
-                      }
+                      // a failed landing-undo is an exceptional failure — the
+                      // catch below counts it and the commit guard holds the
+                      // snapshot back
+                      await store.removeMessage({fileName: written.fileName, path: written.path});
                     }
                     summary.skipped++;
                     emitLog('apply',
@@ -3048,7 +3057,14 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
             }
           }
           catch (e) {
+            // EXCEPTIONAL failure, not a tombstone skip: the message never
+            // reached disk (failed FETCH or write). Committing its row would
+            // make the next run classify it as a local deletion and expunge
+            // server mail that was never downloaded — count it as failed so
+            // the commit guard below keeps the old snapshot (failedOp's
+            // convention: the op is both skipped and failed)
             summary.skipped++;
+            summary.failed++;
             emitLog('apply', `FAILED ${key} post-pull: ${e?.message || e}`, 'warn');
             if (fetchTimedOut(e)) {
               throw e;   // wedged FETCH — abort before the snapshot commit
