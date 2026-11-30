@@ -786,15 +786,13 @@ class ListView extends HTMLElement {
     });
     this.#filter.addEventListener('input', () => this.#applyFilter(this.#filter.value));
     this.#clearFilter.addEventListener('click', () => {
-      this.#filter.value = '';
-      this.#applyFilter('');
+      this.clearFilter();
       this.#filter.focus();
     });
     this.#filter.addEventListener('keydown', e => {
       if (e.key === 'Escape') {
         e.stopPropagation();
-        this.#filter.value = '';
-        this.#applyFilter('');
+        this.clearFilter();
         this.#grid?.focus();
       }
       else if (e.key === 'Enter' && this.#selected.size) {
@@ -936,8 +934,17 @@ class ListView extends HTMLElement {
     this.busy(false);
     this.status('');
     // the filter query survives page changes and folder reloads; the checked
-    // set is re-derived from it so selection == matches stays true
+    // set is re-derived from it so selection == matches stays true. A folder
+    // change clears it instead — the host calls clearFilter() from load().
     this.#applyFilter(this.#filter.value);
+  }
+
+  // Drop the selection filter without moving focus: the textbox, the one-shot
+  // matching state and any matching selection all reset. Used by the toolbar
+  // clear button, Esc, and the host when a different folder is opened.
+  clearFilter() {
+    this.#filter.value = '';
+    this.#applyFilter('');
   }
 
   // Reconcile the list in place with a fresh folder snapshot — the sync /

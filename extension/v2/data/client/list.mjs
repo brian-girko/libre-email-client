@@ -447,8 +447,11 @@ function rerender() {
 // the folder from the disk truth (no caching anywhere).
 async function load(id, name, {refresh = false} = {}) {
   const token = ++loadToken;
-  if (id !== accountId || name !== dirName) {
+  const folderChanged = id !== accountId || name !== dirName;
+  if (folderChanged) {
     page = 0;
+    // a new folder starts without the previous folder's selection filter
+    el.clearFilter();
   }
   accountId = id;
   dirName = name;
