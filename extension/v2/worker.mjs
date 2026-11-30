@@ -174,6 +174,16 @@ chrome.action.onClicked.addListener(async tab => {
 // every module is idle. Here the worker only acquires it (create + wait for
 // the manager's ready handshake) and force-closes it on the Stop path.
 
+// The Stop teardown (sync-stop round-trip + closeNow) is a window: the
+// document stays routable until closeDocument lands. A sync-request racing
+// inside it must not reach the dying document (a job accepted there is
+// killed unreported — its acceptance broadcast already cleared the caller's
+// dirty marks) and must not run ensure() behind closeNow()'s back (that
+// would resurrect the document right after Stop). Both sides wait for the
+// kill to finish: the engine refuses jobs once its own sync-stop ran, and
+// the forward below defers until the teardown is over.
+let stopPromise = null;
+
 // There is no chrome.storage in an offscreen document, so the engine
 // reports run results over runtime messages and this worker stamps
 // sync.lastSyncAt.<id> (the addresses in places that do have storage):
@@ -265,7 +275,15 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
             e?.message || e);
           return [];
         });
-      ensure('sync')
+      // a Stop teardown caught in flight: the forward waits it out — the
+      // dying document must not accept a job (its acceptance broadcast
+      // clears dirty marks the killed job never restores), and ensure()
+      // must not re-create the document behind closeNow()'s back. A
+      // request deferred past the teardown boots the fresh document the
+      // next ensure() brings up and runs there.
+      (stopPromise
+        ? stopPromise.catch(() => {}).then(() => ensure('sync'))
+        : ensure('sync'))
         .then(() => Promise.all([
           withFilters, withDelimiter, loadGatePrefs().catch(() => null),
           withIgnores
@@ -301,8 +319,15 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
     // to every open panel, then force-tear the doc (current job included)
     // down. The killed run never gets to return its bridge ref — drop it
     // here. Badge jobs die with the document; the next trigger re-acquires.
+    // The teardown promise is published as stopPromise: every sync-request
+    // arriving mid-teardown defers behind it instead of racing the dying
+    // document (or resurrecting it via ensure() after closeNow).
     case 'sync-kill':
-      (async () => {
+      // the teardown rides stopPromise (the variable the sync-request
+      // forward defers behind): it spans the sync-stop round-trip AND the
+      // close, so no racing request can reach the dying document or
+      // re-create it behind closeNow()'s back
+      stopPromise = (async () => {
         try {
           const res = await chrome.runtime
             .sendMessage({type: 'sync-stop'})
@@ -313,7 +338,13 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
           await closeNow();
           await release('sync').catch(() => {});
         }
-      })().then(respond).catch(e => respond({ok: false, error: e?.message || String(e)}));
+      })();
+      stopPromise.then(respond)
+        .catch(e => respond({ok: false, error: e?.message || String(e)}))
+        .finally(() => {
+          // the teardown is over: later requests boot a fresh document
+          stopPromise = null;
+        });
       return true;
     // worker/page capability; offscreen documents get the ready ws:// url
     // only. Native mode: refs are per-module keys; the bridge drops after

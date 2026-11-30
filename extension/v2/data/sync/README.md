@@ -63,8 +63,13 @@ panel opens with an empty log pane and a "sync engine not running" note —
 opening a panel never boots the engine; only a job request does (and
 closing the panel merely drops the view). The offscreen document exists
 only while the job queue has work: an empty queue closes it, the Stop
-button closes it now. The log var itself is the only log store — it dies
-with the document, by design.
+button closes it now. Stop also flips the engine into its stopping state:
+every job request arriving during (or after) the teardown is refused
+without the acceptance broadcast, so the dirty store keeps the marks of
+anything Stop did not run — page-side requests defer until the teardown
+is over and then run in the fresh document; the dirty cadence retries
+what remains. The log var itself is the only log store — it dies with
+the document, by design.
 
 Jobs are deduped per view, not in the queue: a submitted request carries a
 rid, its own button stays pinned until the engine's 'sync-jobs' broadcast
@@ -87,9 +92,15 @@ runs are separate families never merged into each other):
   the queue and its view's button unpins via the broadcast);
 - a folder-based request is dropped outright ("already covered", logged
   on the queue) when a full-account run of the same family for that
-  account is queued or already running;
+  account is QUEUED, and it FOLLOWS an already-RUNNING one instead
+  (queued behind it — the running run's survey predates the request, so
+  only its own fresh survey can cover what was edited since; filter
+  parity still hands the list to the in-flight run for its post-sync
+  pass);
 - a full request folds every queued folder-based job of the same
-  account+family, and dedupes against a queued twin of its own;
+  account+family, and dedupes against a queued twin of its own; an
+  identical request arriving while a full run is RUNNING follows it the
+  same way (and still dedupes against a queued twin);
 - filter parity on every fold/drop that absorbs one job into another:
   a surviving bare job (an interface submission) adopts the absorbed
   request's filter list — in-flight full runs get it for their post-sync
@@ -893,8 +904,12 @@ in-process fallback) and written through a temporary file plus rename. A
 missing file is an empty journal; an unreadable or malformed journal fails
 the sync closed. The offscreen fs-event watcher also persists removals
 that bypass `purgeMessages()` and feeds them to the running engine
-immediately. Its parser keys on the gateway's real operation name —
-removals are `'delete'`, not `'remove'`.
+immediately — the delivery is bound to the session that was live when the
+event arrived: a callback resuming after that session ended never
+cross-feeds the next session's engines (the next job may be another
+account's), while the durable write still reaches the captured store. Its
+parser keys on the gateway's real operation name — removals are
+`'delete'`, not `'remove'`.
 
 The engine consults the list at three levels: the classifier turns a
 tombstoned UID into `deleteServer` instead of a pull; the pull writers

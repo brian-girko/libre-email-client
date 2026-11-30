@@ -39,7 +39,17 @@
 //                   (their dir marks come back via 'sync-pending-dirs'
 //                   too), says goodbye to the sync-views (a final log
 //                   broadcast they all receive) and lets the worker close
-//                   this document
+//                   this document. The engine then REFUSES every further
+//                   job ({started:false, reason:'stopping'} — no
+//                   acceptance broadcast, dirty marks survive) until the
+//                   document dies: a job accepted inside the Stop window
+//                   would be killed unreported while its acceptance had
+//                   already cleared the caller's dirty marks. Queue-merge
+//                   parity: scoped (folder-based) work and an incoming
+//                   full run QUEUE BEHIND an in-flight full run of the
+//                   same account+family instead of being dropped — the
+//                   in-flight run's survey predates the request, and only
+//                   a fresh survey can cover what was edited since.
 //   sync-confirm   {requestId, ok, reason} → answers a pending purge/drop
 //                  gate (reason:'rejected' = explicit Keep/Cancel; answers
 //                  arrive over the 'sync-confirm' port, sendMessage kept as
@@ -384,15 +394,55 @@ const miningBatch = Math.max(1,
 // instant feed was dead code, and mid-run deletions were only caught at
 // chunk boundaries (when a durable tombstone existed at all).
 
-let watcherStore = null;      // the live session's MaildirStore (or null)
 const liveEngines = new Set(); // engines created by the current session
 
-chrome.runtime.onMessage.addListener(async msg => {
-  if (!watcherStore || msg?.type !== 'fs-event') {
+// The watcher's delivery binding: one object per session, holding that
+// session's store, its engine set and a generation token. A delayed
+// fs-event callback captures the object at entry and re-checks it after
+// its awaits, so a callback resuming AFTER its session ended — and a new
+// one started, possibly for another account — can never feed the old
+// account's tombstones into the new session's engines.
+let watcherSession = null;    // {store, engines, gen} — the live session
+let watcherGen = 0;
+
+/** bind the tombstone watcher to a starting session (withSession) */
+function beginWatchSession(store) {
+  watcherGen++;
+  watcherSession = {store, engines: liveEngines, gen: watcherGen};
+  return watcherSession;
+}
+
+/** release an ending session's binding (withSession's finally) */
+function endWatchSession(session) {
+  if (watcherSession === session) {
+    watcherSession = null;
+  }
+}
+
+chrome.runtime.onMessage.addListener(msg => {
+  if (!watcherSession || msg?.type !== 'fs-event') {
     return;   // no session running, or not an fs-event — nothing to do
   }
+  // the session is captured synchronously here and again inside
+  // feedFsEvent: its awaits must never re-point the delivery at a later
+  // session (the serial queue may have started the next job's session,
+  // for another account, by the time the awaits resolve)
+  feedFsEvent(msg).catch(() => {});
+});
+
+/**
+ * Deliver one fs-event's tombstones to a CAPTURED session: narrate and
+ * feed that session's engines only while it is still the live one, then
+ * persist durably into the captured store regardless — the deletion is a
+ * fact of that account's dir, whatever session is live now.
+ */
+async function feedFsEvent(msg) {
+  const session = watcherSession;
+  if (!session) {
+    return;
+  }
+  const store = session.store;
   try {
-    const store = watcherStore;
     const account = store.account ?? store.slug;
     const rawEntries = tombstonesFromFsEvent(msg,
       {account, delimiter: store.delimiter});
@@ -414,15 +464,21 @@ chrome.runtime.onMessage.addListener(async msg => {
     }
     // Feed the live engine first so a slow journal write cannot reopen the
     // mid-sync pull race, then persist for failed runs and future syncs.
-    for (const entry of entries) {
-      for (const engine of liveEngines) {
-        try {
-          engine.noteTombstones([entry]);
+    // Session-bound: the CAPTURED session's engines, and only while that
+    // session is still the live one — a callback resuming after the
+    // session ended must not cross-feed (the next session may be another
+    // account's; its own tombstone needs are met by the durable write).
+    if (watcherSession === session) {
+      for (const entry of entries) {
+        for (const engine of session.engines) {
+          try {
+            engine.noteTombstones([entry]);
+          }
+          catch {}
         }
-        catch {}
+        engineLog('sync',
+          `tombstoned ${entry.folder}/${entry.uid} (deleted outside the engine while syncing)`);
       }
-      engineLog('sync',
-        `tombstoned ${entry.folder}/${entry.uid} (deleted outside the engine while syncing)`);
     }
     // Canonical files can recover their stable identity from the last
     // committed snapshot; unresolved foreign markers remain identity-only
@@ -457,7 +513,7 @@ chrome.runtime.onMessage.addListener(async msg => {
     }
   }
   catch {}
-});
+}
 
 // ---------------------------------------------------------------- jobs
 
@@ -470,6 +526,14 @@ let activeLabel = null;
 let activeJob = null;         // the RUNNING job (queue[0] while draining):
                               // merges and drops only ever consider the
                               // pending entries, never the live sessions
+// the kill path ran (or is running): the document is about to be torn
+// down. Jobs are REFUSED while set — a job accepted inside the Stop
+// window (between the engine's sync-stop ack and the worker's
+// closeNow()) would be killed with the document before it could report
+// its scope back, while its acceptance broadcast already cleared the
+// caller's dirty marks. Refusing keeps those marks: the dirty cadence
+// retries what Stop did not cover.
+let stopping = false;
 
 // the job-carried gate preferences (sync-ui.purge / sync-ui.drop, resolved
 // by a chrome.storage-owning caller): the headless gate default below
@@ -636,20 +700,26 @@ function mergeQueue(msg) {
     accountKey(j.account) === accKey;
 
   if (DIR_KINDS.has(kind)) {
-    // a full run in flight already sweeps the whole account
+    // a full run IN FLIGHT has already swept its survey: a folder edited
+    // AFTER that survey is not in the running plan, so the scoped pass
+    // must not be dropped — it follows the run instead (the old
+    // drop-and-wipe cleared the request's dirty marks for work the
+    // running plan can never cover). Best-effort filter parity stays:
+    // the in-flight run's pull-time route finder is fixed, but its
+    // post-sync filter pass reads job.filters when the run settles —
+    // attaching now still filters its landed pulls. Falling through: the
+    // pending queue may still absorb the request into an earlier dir job
+    // or drop it against a QUEUED full run (one that has not surveyed
+    // yet) — the lines below narrate the final disposition.
     if (FULL_KINDS.has(activeJob?.kind) && sameAcc(activeJob)) {
-      // best-effort filter parity: the in-flight run's pull-time route
-      // finder is fixed, but its post-sync filter pass reads job.filters
-      // when the run settles — attaching now still filters its landed
-      // pulls ("received messages are filtered")
       if (adoptFilters(activeJob, msg)) {
         engineLog('queue',
-          `${describeJob(msg)} dropped — a full ${family === 'dry' ? 'dry' : 'sync'} run is in flight for this account (its filter list adopted)`);
-        return 'dropped';
+          `${describeJob(msg)} follows the in-flight full ${family === 'dry' ? 'dry' : 'sync'} run for this account (its filter list adopted)`);
       }
-      engineLog('queue',
-        `${describeJob(msg)} dropped — a full ${family === 'dry' ? 'dry' : 'sync'} run is in flight for this account`);
-      return 'dropped';
+      else {
+        engineLog('queue',
+          `${describeJob(msg)} follows the in-flight full ${family === 'dry' ? 'dry' : 'sync'} run for this account`);
+      }
     }
     const fullIdx = queue.findIndex(j => j !== activeJob && FULL_KINDS.has(j.kind) && sameAcc(j));
     if (fullIdx >= 0) {
@@ -683,6 +753,13 @@ function mergeQueue(msg) {
     }
   }
   else if (FULL_KINDS.has(kind)) {
+    // an identical full run IN FLIGHT has already surveyed: the incoming
+    // full request follows it instead of being dropped — its own fresh
+    // survey then covers whatever was edited since (the drop here would
+    // broadcast the acceptance and WIPE the account's dirty record for
+    // edits the in-flight run's plan can never cover). Falling through:
+    // a QUEUED full twin still dedupes the request away below (it has
+    // not surveyed yet), with full filter parity.
     if (FULL_KINDS.has(activeJob?.kind) && sameAcc(activeJob)) {
       // best-effort filter parity, same as the dir-on-full case above: the
       // in-flight run's pull-time route finder is fixed, but its post-sync
@@ -691,12 +768,12 @@ function mergeQueue(msg) {
       // filter-carrying request whole)
       if (adoptFilters(activeJob, msg)) {
         engineLog('queue',
-          `${describeJob(msg)} dropped — an identical full run is in flight for this account (its filter list adopted)`);
-        return 'dropped';
+          `${describeJob(msg)} follows the identical full run in flight (its filter list adopted)`);
       }
-      engineLog('queue',
-        `${describeJob(msg)} dropped — an identical full run is in flight`);
-      return 'dropped';
+      else {
+        engineLog('queue',
+          `${describeJob(msg)} follows the identical full run in flight`);
+      }
     }
     const dupIdx = queue.findIndex(j => j !== activeJob && FULL_KINDS.has(j.kind) && sameAcc(j));
     if (dupIdx >= 0) {
@@ -1128,6 +1205,9 @@ async function withSession(job) {
   // "received messages are filtered, error or not"
   let engine = null;
   let account = null;
+  // the watcher's delivery binding for THIS session (hoisted: the finally
+  // releases it on every exit path)
+  let watchSession = null;
   try {
     // the stored gate preferences ride in the job: the headless defaults
     // follow them until this session ends (the last job's prefs stand)
@@ -1209,9 +1289,10 @@ async function withSession(job) {
         : '/'});
     await store.open();
     // the tombstone watcher watches THIS account's dir while the session
-    // runs (see the watcher block at the module top)
-    watcherStore = store;
+    // runs (see the watcher block at the module top): the session object
+    // is what delayed fs-event callbacks bind to
     liveEngines.clear();
+    watchSession = beginWatchSession(store);
     if (job.kind === 'discard') {
       engineLog('discard', 'wiping the local copy…');
       const freed = await store.reset();
@@ -1461,7 +1542,7 @@ async function withSession(job) {
     }
     store = null;
     // the session is over: no watcher feed, no live engines
-    watcherStore = null;
+    endWatchSession(watchSession);
     liveEngines.clear();
     letBridgeSleep();
     // our ref is due back: the bridge drops after this (or stays for a
@@ -1573,6 +1654,16 @@ function handle(msg) {
     case 'sync-ui-init':        // a panel opened: hand over the whole log var
       return handleInit();
     case 'sync-job': {          // routed here by the manager (worker → doc)
+      if (stopping) {
+        // Stop ran (or is running): the document is about to be torn down
+        // and a job accepted now would die with it — unreported, while its
+        // acceptance broadcast already cleared the caller's dirty marks.
+        // No enqueue, NO acceptance broadcast: the marks survive and the
+        // dirty cadence retries what Stop did not cover.
+        engineLog('queue',
+          `${describeJob(msg)} rejected — the engine is stopping`, 'warn');
+        return {ok: true, started: false, reason: 'stopping'};
+      }
       if (!acceptsJob(msg)) {
         engineLog('request',
           `rejected bad request: ${JSON.stringify(msg?.kind)} · ` +
@@ -1604,7 +1695,9 @@ function handle(msg) {
     case 'sync-stop': {
       // the kill path: the current job is torn down WITH this document
       // (the worker closes it right after our ack); the queued ones are
-      // dropped here. Every <sync-view> hears the goodbye.
+      // dropped here. Every <sync-view> hears the goodbye. From here on
+      // the engine refuses every further job (the Stop window guard).
+      stopping = true;
       engineLog('kill',
         `sync stopped by the interface — ${queue.length} queued job(s) dropped`, 'warn'
       );
@@ -1665,6 +1758,28 @@ function idleSync() {
 }
 
 export {handle, onGatePort};
+
+// Test surface: the queue-merge rules and the watcher's session-bound
+// delivery are unit-testable under plain node (this module registers no
+// chrome side effects beyond the import-time fs-event listener; nothing
+// here runs without the manager routing traffic).
+export const _test = {
+  mergeQueue,
+  /** replace the pending queue wholesale (the running job is untouched) */
+  seedQueue(items) {
+    queue.length = 0;
+    queue.push(...items);
+  },
+  /** point the "in-flight run" the merge rules reason about */
+  setActiveJob(job) {
+    activeJob = job;
+  },
+  /** read-only view of the pending queue */
+  peekQueue: () => queue.slice(),
+  feedFsEvent,
+  beginWatchSession,
+  endWatchSession
+};
 
 // prime the access state so a panel opening mid-queue sees a real verdict
 rechecking().catch(() => {});
