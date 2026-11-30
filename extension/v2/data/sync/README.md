@@ -477,7 +477,8 @@ the parameter) — `HIGHESTMODSEQ` as a decimal string.
    the size-adoption path keeps recognizing their local copies; more than
    1000 of them falls back to the honest full sweep.
 3. **Full envelope sweep** — the pre-incremental behavior: first survey of a
-   folder, a resync (uidvalidity changed or the local dir missing), an old
+   folder, a resync (uidvalidity changed, the local dir missing, or the
+   folder's `.resyncing` marker from an interrupted resync), an old
    wasm core without the `fetch_flags` export (the facade reports it and the
    tier is skipped), or a server whose counters disagree with its listings.
    The sweep pages 500 uids per call with the same adaptive stride: an empty
@@ -657,6 +658,22 @@ local copy** button does the same on demand (plus a `lastSyncAt = null`
 stamp in storage.local) — use it once if a pull was cut off by the older
 message-grammar bug or the folder layout changes.
 
+**Resync-in-progress marker (`.resyncing`):** the resync's wipe runs BEFORE
+its new snapshot can commit, so a run that dies inside that window leaves an
+existing empty (or partial) dir under a full old snapshot — the exact shape
+the "in K, gone locally, still on the server" rule reads as mass local
+deletion. The engine therefore stamps `<dir>/.resyncing` BEFORE the wipe:
+the survey reads the marker like an epoch change (full sweep, resync op,
+`initial` pulls for every server uid, and the per-uid deletion inference is
+skipped entirely — genuine user deletions still apply through their
+msgid-keyed tombstones), and only the resync's own snapshot commit clears
+the marker (a failed clear costs one extra re-resync — fails safe). A
+torn marker write can only mean the wipe never started: the marker write
+completes before any destructive step, and a store that cannot stamp it
+fails the resync op closed — nothing is wiped unmarked. The marker lives in
+the Maildir dir itself: `wipeFolder` preserves it, `removeFolder`/`reset`
+remove it with the folder it belongs to.
+
 **Pending-pull journal (`.pending-pulls.json`):** an interrupted run's
 pulled files are on disk while the snapshot stays untouched, so their
 uids are known to neither K nor (after ANOTHER client deleted the mail on
@@ -800,7 +817,10 @@ declines instantly, and with no responder at all it waits out a generous
 timeout and auto-declines. An explicit Keep/Cancel arrives as
 `reason:'rejected'` and gets its own log line); declining it strips the `deleteServer` ops from the
 plan for that run, so the server copy is kept and the questions re-ask
-on the next sync. Local Trash moves stay unaffected: a rename inside the
+on the next sync. The gate FAILS CLOSED: an engine built without a
+`confirmPurge` callback at all declines its gated purges too (logged as
+`no purge gate available`) — a headless run must never mass-delete
+unattended. Local Trash moves stay unaffected: a rename inside the
 handle keeps the SOURCE folder's FMD5 in the filename
 (`moveMessage(..., {keepFmd5: true})`), producing the foreign-FMD5
 interloper the engine replays as a single server MOVE (filter moves are

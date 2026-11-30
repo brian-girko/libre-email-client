@@ -376,7 +376,36 @@ function mockStore(snapshot, listings, delimiter = '/', failRenames = false, pre
     async saveState(snap) {
       saved.push(snap);
     },
-    async clearUidValidity() {}
+    async clearUidValidity() {},
+    // the resync-in-progress markers (<dir>/.resyncing): an in-memory set,
+    // seeded per scenario (a previous run died between its wipe and its
+    // commit); markResyncStart/clearResyncMarker record for lifecycle
+    // assertions (what was stamped when, what the commit spent)
+    resyncMarkers: new Set(),
+    resyncMarks: [],
+    resyncClears: [],
+    async readResyncMarker(folder) {
+      return this.resyncMarkers.has(folder) ? 'resyncing' : null;
+    },
+    async markResyncStart(folder) {
+      this.resyncMarks.push(folder);
+      this.resyncMarkers.add(folder);
+    },
+    async clearResyncMarker(folder) {
+      this.resyncClears.push(folder);
+      this.resyncMarkers.delete(folder);
+    },
+    // the resync op's destructive step: the mock records the call and drops
+    // the tracked message files from its OWN listing view — the next store
+    // instance models the post-wipe disk (scenarios build fresh listings)
+    wiped: [],
+    async wipe(folder) {
+      this.wiped.push(folder);
+      const l = listings.get(folder);
+      if (l) {
+        l.entries.clear();
+      }
+    }
   };
 }
 
@@ -3341,6 +3370,187 @@ const emptyFolders = () => ({
   const engine2 = createSync(mockMail(server), mockStore(snapshot, listings), {log: quietLog});
   const {summary} = await engine2.run({dry: false});
   assert.equal(summary.failed, 0, 'the follow-up run is clean');
+}
+
+// ---- scenario R1: an interrupted resync never plans mass server deletes ----
+// A resync wipes the local mirror BEFORE its snapshot can commit. A run that
+// dies inside that window leaves an existing empty dir under a full snapshot:
+// the next survey used to read every snapshot uid as a local deletion and
+// plan deleteServer for all of them (the P0 mass-delete). The resync marker
+// the interrupted run stamped keeps resync semantics alive: the plan is a
+// resync op + full initial pulls, and the deletion inference never fires.
+{
+  const m5 = await idOf('m5');
+  const m7 = await idOf('m7');
+  const m8 = await idOf('m8');
+  const server = new Map([
+    ['INBOX', dirState(1000, 9, [[5, 'm5'], [7, 'm7'], [8, 'm8']])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      INBOX: {uidvalidity: 1000, uidnext: 9, messages: {
+        5: {msgid: m5, flags: []}, 7: {msgid: m7, flags: []}, 8: {msgid: m8, flags: []}
+      }}
+    }
+  };
+  // the wiped mirror: the dir exists, every message file is gone
+  const listings = new Map([['INBOX', listing([])]]);
+  const store = mockStore(snapshot, listings);
+  store.resyncMarkers.add('INBOX');
+  const engine = createSync(mockMail(server), store, {log: quietLog});
+  const {plan} = await engine.plan();
+
+  assert.deepEqual(plan.ops.map(o => o.kind), ['resync', 'pull', 'pull', 'pull'],
+    'the marker resumes the resync: wipe + full re-pull, ' +
+    JSON.stringify(plan.ops.map(describeOp)));
+  assert.equal(plan.ops[0].reason, 'resync in progress',
+    'the resync op names its marker-driven cause');
+  assert.equal(plan.ops.filter(op => op.kind === 'deleteServer').length, 0,
+    'no deleteServer was inferred from the wiped mirror');
+  assert.equal(plan.ops.filter(op => op.kind === 'purgeLocal').length, 0,
+    'no purgeLocal was inferred from the wiped mirror');
+  assert.ok(plan.ops.filter(op => op.kind === 'pull').every(op => op.initial),
+    'every pull is an initial (resync) pull');
+}
+
+// ---- scenario R2: the interrupted resync resumes end to end ----------------
+// Run A stamps the marker, wipes, and dies mid-pull (one FETCH fails): the
+// snapshot is NOT committed and the marker stays. Run B (fresh store, empty
+// mirror, marker present) re-plans the resync, re-pulls EVERYTHING, commits,
+// and only then spends the marker. No run in between may infer mass
+// local deletion.
+{
+  const m5 = await idOf('m5');
+  const m7 = await idOf('m7');
+  const m8 = await idOf('m8');
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      INBOX: {uidvalidity: 1000, uidnext: 9, messages: {
+        5: {msgid: m5, flags: []}, 7: {msgid: m7, flags: []}, 8: {msgid: m8, flags: []}
+      }}
+    }
+  };
+  const freshServer = () => new Map([
+    ['INBOX', dirState(1000, 9, [[5, 'm5'], [7, 'm7'], [8, 'm8']])]
+  ]);
+
+  // run A: the resync's FETCH for uid 8 fails — the run dies mid-pull
+  // (the local dir is MISSING: the same-epoch "local dir missing" resync —
+  // its apply stamps the marker, wipes, and starts the full re-pull)
+  const serverA = freshServer();
+  serverA.get('INBOX').raws.delete(8);   // row survives, bytes are unreachable
+  const storeA = mockStore(snapshot, new Map());
+  const engineA = createSync(mockMail(serverA), storeA, {log: quietLog});
+  const summaryA = (await engineA.run({dry: false})).summary;
+
+  assert.equal(summaryA.failed, 1, 'the failed pull failed the run');
+  assert.deepEqual(storeA.wiped, ['INBOX'], 'the resync op wiped the mirror');
+  assert.deepEqual(storeA.resyncMarks, ['INBOX'],
+    'the marker was stamped BEFORE the wipe');
+  assert.deepEqual(storeA.saved, [], 'the snapshot was NOT committed');
+  assert.ok(storeA.resyncMarkers.has('INBOX'),
+    'the marker survived the failed run');
+
+  // run B: the marker still reads as resync — full re-pull, clean commit
+  const serverB = freshServer();
+  const storeB = mockStore(snapshot, new Map([['INBOX', listing([])]]));
+  storeB.resyncMarkers.add('INBOX');
+  const engineB = createSync(mockMail(serverB), storeB, {log: quietLog});
+  const summaryB = (await engineB.run({dry: false})).summary;
+
+  assert.equal(summaryB.failed, 0, 'the resumed run is clean');
+  assert.equal(summaryB.serverDeletes, 0, 'no deleteServer was planned');
+  assert.equal(summaryB.added, 3, 'every message was re-pulled');
+  assert.deepEqual(storeB.wiped, ['INBOX'],
+    'the resumed resync re-wipes (idempotent) before re-pulling');
+  assert.equal(storeB.saved.length, 1, 'the resumed run committed');
+  const msgs = storeB.saved[0].folders.INBOX.messages;
+  assert.equal(msgs['5']?.msgid, m5, 'uid 5 is back in K');
+  assert.equal(msgs['7']?.msgid, m7, 'uid 7 is back in K');
+  assert.equal(msgs['8']?.msgid, m8, 'uid 8 — the one run A lost — is back in K');
+  assert.deepEqual(storeB.resyncClears, ['INBOX'],
+    'the commit spent the resync marker');
+  assert.equal(storeB.resyncMarkers.size, 0, 'no marker is left behind');
+}
+
+// ---- scenario R3: a failed marker write fails the resync closed -------------
+// The marker must be on disk before anything destructive happens: a store
+// that cannot stamp it aborts the resync op — nothing is wiped unmarked, the
+// snapshot stays, and the next run re-detects the missing local dir.
+{
+  const m5 = await idOf('m5');
+  const server = new Map([
+    ['INBOX', dirState(1000, 9, [[5, 'm5']])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      INBOX: {uidvalidity: 1000, uidnext: 9, messages: {
+        5: {msgid: m5, flags: []}
+      }}
+    }
+  };
+  // the whole Maildir dir is missing (the "local dir missing" resync shape)
+  const store = mockStore(snapshot, new Map());
+  store.markResyncStart = async () => { throw new Error('mock-fs: marker write failed'); };
+  const engine = createSync(mockMail(server), store, {log: quietLog});
+  const {summary} = await engine.run({dry: false});
+
+  assert.equal(summary.failed, 1, 'the marker write failure failed the resync op');
+  assert.deepEqual(store.wiped, [],
+    'nothing was wiped without its marker: ' + JSON.stringify(store.wiped));
+  assert.deepEqual(store.saved, [], 'no snapshot was committed');
+  assert.equal(store.resyncMarkers.size, 0, 'no marker was recorded');
+}
+
+// ---- scenario R4: a missing purge gate declines gated deletes ---------------
+// The "in K, gone locally, still on the server" inference with an empty
+// mirror (no tombstone, no marker) plans a gated deleteServer. A run whose
+// engine has NO confirmPurge callback used to execute it unattended; it now
+// fails closed — the op is dropped exactly like a declined prompt, and only
+// an explicit gate can let the delete through.
+{
+  const m5 = await idOf('m5');
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      INBOX: {uidvalidity: 1000, uidnext: 9, messages: {
+        5: {msgid: m5, flags: []}
+      }}
+    }
+  };
+  const freshServer = () => new Map([
+    ['INBOX', dirState(1000, 9, [[5, 'm5']])]
+  ]);
+  // the wiped mirror again, but NO resync marker: the deletion inference
+  // legitimately fires (this is what protects a genuine local deletion)
+  const freshListings = () => new Map([['INBOX', listing([])]]);
+
+  const serverA = freshServer();
+  const storeA = mockStore(snapshot, freshListings());
+  const engineA = createSync(mockMail(serverA), storeA, {log: quietLog});
+  const summaryA = (await engineA.run({dry: false})).summary;
+
+  assert.equal(summaryA.serverDeletes, 0,
+    'no purge gate, no delete: the gated purge was declined');
+  assert.equal(summaryA.skipped, 1, 'the declined op counts as skipped');
+  assert.deepEqual(serverA.get('INBOX').rows.has(5), true,
+    'the server copy was kept');
+
+  const serverB = freshServer();
+  const storeB = mockStore(snapshot, freshListings());
+  const engineB = createSync(mockMail(serverB), storeB, {
+    log: quietLog,
+    confirmPurge: () => true
+  });
+  const summaryB = (await engineB.run({dry: false})).summary;
+
+  assert.equal(summaryB.serverDeletes, 1,
+    'an explicit gate lets the delete through');
+  assert.equal(serverB.get('INBOX').rows.has(5), false,
+    'the server copy is gone');
 }
 
 console.log('sync.test: all scenarios pass');

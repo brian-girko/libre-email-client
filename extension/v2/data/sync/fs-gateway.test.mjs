@@ -659,9 +659,21 @@ ok('flag reconcile also lands on commit only (no in-place cache flip)');
 // gateway; assert it exists, then wipe and check it went with the mail
 const sidecar = 'acc/INBOX/.headers.json';
 assert.ok(await deltaFs.reader.exists(sidecar), 'sanity: listThreads wrote the sidecar');
+// a resync in flight: the marker goes down before the wipe and must survive
+// it (the next survey reads it as `resync` until the resync's own commit)
+await deltaStore.markResyncStart('INBOX');
+assert.ok(await deltaFs.reader.exists('acc/INBOX/.resyncing'),
+  'sanity: markResyncStart wrote the marker');
 const wipedFiles = await deltaStore.wipe('INBOX');
 assert.equal(wipedFiles, 1, 'the message file went');
 assert.equal(await deltaFs.reader.exists(sidecar), false, 'the sidecar went with it');
+assert.ok(await deltaFs.reader.exists('acc/INBOX/.resyncing'),
+  'the resync marker survives the wipe — the interrupted-run guard holds');
+assert.ok(await deltaStore.readResyncMarker('INBOX'),
+  'readResyncMarker sees the surviving marker (any content counts)');
+await deltaStore.clearResyncMarker('INBOX');
+assert.equal(await deltaStore.readResyncMarker('INBOX'), null,
+  'clearResyncMarker spends the marker');
 // (this fixture never wrote a .uidvalidity — only the sync engine's pull
 // path does; the wipe leaves it alone either way, maildir.wipeFolder only
 // sweeps tmp/new/cur plus the sidecar)

@@ -414,6 +414,40 @@ export async function clearUidValidity(fs, accountPath, folder, delimiter = '/')
   catch {}
 }
 
+// ---- resync-in-progress marker -------------------------------------------
+// A resync wipes the local mirror BEFORE the new snapshot can commit, so a
+// run that dies inside that window leaves an existing empty (or partial)
+// dir: the next survey would read every snapshot uid as a local deletion
+// and plan mass deleteServer ops. The marker keeps resync semantics alive
+// across the whole window — written BEFORE the first destructive step,
+// read as `resync` by the survey, cleared ONLY by the resync's own
+// snapshot commit. Atomicity is by ordering: the write completes before
+// the wipe starts, so a torn write can only mean the wipe never ran (normal
+// state intact — any readable content counts). It lives in the Maildir dir
+// itself: wipeFolder() preserves it, removeFolder()/reset() remove it with
+// the folder it belongs to.
+
+export async function readResyncMarker(fs, maildir) {
+  try {
+    const raw = await fs.reader.readText(maildir.dir + '/.resyncing');
+    return raw.trim() || null;
+  }
+  catch {
+    return null;
+  }
+}
+
+export async function writeResyncMarker(fs, maildir) {
+  await fs.writer.write(maildir.dir + '/.resyncing', new Date().toISOString());
+}
+
+export async function clearResyncMarker(fs, accountPath, folder, delimiter = '/') {
+  try {
+    await fs.writer.remove(accountPath + '/' + dirNameFor(folder, delimiter) + '/.resyncing');
+  }
+  catch {}
+}
+
 /**
 /**
  * Scans cur/ + new/ + tmp/, one entry per parseable message file PLUS every
@@ -1075,6 +1109,31 @@ export class MaildirStore {
   /** deletes the stale .uidvalidity marker (folder about to be re-created) */
   async clearUidValidity(folder, delimiter = this.delimiter) {
     await clearUidValidity(this.fs, this.account, folder, delimiter);
+  }
+
+  /**
+   * The resync-in-progress marker (<dir>/.resyncing): stamps that this
+   * folder's mirror is being wiped for a re-pull whose snapshot commit is
+   * still ahead. The survey reads it as `resync` — a run interrupted
+   * between the wipe and the commit must never let the next one classify
+   * the wiped mirror as mass local deletion. null when absent (or the dir
+   * is missing).
+   * @returns {Promise<string|null>} marker content, null when no resync is in flight
+   */
+  async readResyncMarker(folder) {
+    const maildir = await this.folder(folder, {create: false});
+    return maildir ? readResyncMarker(this.fs, maildir) : null;
+  }
+
+  /** stamps the resync-in-progress marker BEFORE any destructive resync step */
+  async markResyncStart(folder) {
+    const maildir = await this.folder(folder, {create: true});
+    await writeResyncMarker(this.fs, maildir);
+  }
+
+  /** deletes the resync-in-progress marker (the resync's snapshot committed) */
+  async clearResyncMarker(folder, delimiter = this.delimiter) {
+    await clearResyncMarker(this.fs, this.account, folder, delimiter);
   }
 
   /**

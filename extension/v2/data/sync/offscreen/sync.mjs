@@ -728,7 +728,7 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
    * The full server+local picture in one read-only pass.
     * @returns {Promise<{snap, folders: Map<string,Folder>, localOnly: string[]}>}
     *   Folder: {name, uidvalidity, uidnext, exists, highestModSeq, server, last,
-    *   resync, local, localMissing, unchanged}
+    *   resync, resyncMarker, local, localMissing, unchanged}
     */
   async function surveyNow() {
     const snap = await store.loadState();
@@ -797,8 +797,19 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       // folder has not changed since this SELECT — zero message calls.
       const highestModSeq = st?.highestModSeq ?? null;
       const current = snap.folders[f.name] ?? null;
-      const resync = !!current?.uidvalidity && Number(current.uidvalidity) !== uidvalidity;
+      // An in-flight resync's own marker counts like an epoch change: a
+      // previous run was interrupted between its wipe and its snapshot
+      // commit, so the mirror on disk is empty or partial while the
+      // snapshot still describes the full folder — without the marker the
+      // next run would classify every snapshot uid as a local deletion
+      // (mass deleteServer). With it, resync semantics hold until the
+      // resync's own commit clears the marker. The store's delimiter is
+      // set FIRST: the marker path resolves through the folder's own
+      // delimiter, not the previous folder's.
       store.delimiter = f.delimiter || '/';
+      const resyncMarker = !!(await store.readResyncMarker(f.name));
+      const resync = (!!current?.uidvalidity && Number(current.uidvalidity) !== uidvalidity) ||
+        resyncMarker;
       const local = resync ? null : (await listLocalCached(f.name));
       // null when the whole Maildir dir is gone (or not a Maildir) — the
       // dir-level form of "vanished locally" (see plan()'s resync branch)
@@ -817,13 +828,14 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
         server,
         last: current,
         resync,
+        resyncMarker,
         localMissing,
         local,
         unchanged
       };
       folders.set(f.name, F);
       onProgress?.({phase: 'survey', folder: f.name, done: ++done, total});
-      emitLog('survey', `${f.name}: server=${server.size} local=${local ? local.entries.size : '?'} foreign=${local ? local.interlopers.length : 0} untracked=${local ? local.untracked.length : 0} ignored=${local ? local.excluded.length : 0} tmp=${local ? local.stranded.length : 0}${resync ? '  ⟳ RESYNC (uidvalidity changed)' : localMissing ? '  ⟳ RESYNC (local dir missing)' : ''}${unchanged ? '  ✓ unchanged' : ''}`);
+      emitLog('survey', `${f.name}: server=${server.size} local=${local ? local.entries.size : '?'} foreign=${local ? local.interlopers.length : 0} untracked=${local ? local.untracked.length : 0} ignored=${local ? local.excluded.length : 0} tmp=${local ? local.stranded.length : 0}${resync ? (resyncMarker ? '  ⟳ RESYNC (resync in progress)' : '  ⟳ RESYNC (uidvalidity changed)') : localMissing ? '  ⟳ RESYNC (local dir missing)' : ''}${unchanged ? '  ✓ unchanged' : ''}`);
       // keyword visibility: unencodable IMAP keywords ($Filtered, …) cannot
       // live in Maildir filenames, so they ride the SNAPSHOT only —
       // server-owned state, never encoded, never compared against files.
@@ -1496,7 +1508,8 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
         // skipped for restricted folders: full diffs belong to their own run
       }
       else if (F.resync) {
-        ops.push({kind: 'resync', folder: name});
+        ops.push({kind: 'resync', folder: name,
+          ...(F.resyncMarker ? {reason: 'resync in progress'} : {})});
       }
       else if (F.localMissing && F.last) {
         // the server folder still exists but its local Maildir dir was
@@ -2093,6 +2106,11 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
     selected = null;
     const adoptedMsgids = plan.__adoptedMsgids ?? null;
     const summary = summarize(plan);
+    // The gates' declines never reach apply (their ops were filtered out
+    // before it) — carry the skipped counts they recorded onto this
+    // summary, so the returned numbers include what the run did NOT do.
+    summary.skipped += plan.__declinedPurges ?? 0;
+    summary.skipped += plan.__declinedDrops ?? 0;
     // executed counts start at zero; summarize() only carries intent
     for (const [key, value] of Object.entries(summary.folders)) {
       summary.folders[key] = blankCounts();
@@ -2131,6 +2149,12 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
     const serverAppends = new Map();     // folder → count
     const serverRemovals = new Map();    // folder → Set<uid>
     const serverFlagDeltas = new Map();  // folder → Map<uid, [{add, remove}]>
+    // folders THIS run stamped with a resync marker (the resync op below).
+    // They join the survey's own marker folders at commit time: the marker
+    // is spent only by a committed snapshot, so a failed run leaves every
+    // marker down and the next run resumes the resync instead of reading
+    // the wiped mirror as mass local deletion.
+    const resyncMarked = new Set();
     const serverAppend = name =>
       serverAppends.set(name, (serverAppends.get(name) ?? 0) + 1);
     const serverRemove = (name, uid) => {
@@ -2525,6 +2549,13 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       try {
         switch (op.kind) {
           case 'resync': {
+            // The marker goes down BEFORE the first destructive step: a run
+            // that dies between this wipe and its snapshot commit must leave
+            // the next survey reading resync semantics (full re-pull), never
+            // the wiped mirror as mass local deletion. A failed marker write
+            // fails the op — nothing is wiped unmarked.
+            await store.markResyncStart(op.folder);
+            resyncMarked.add(op.folder);
             await store.wipe(op.folder);
             store.clearUidValidity(op.folder).catch(() => {});
             emitLog('apply', `wiped ${op.folder}`);
@@ -3181,6 +3212,27 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
     }
     await store.saveState(snapOut);
     emitLog('sync', `committed state: ${Object.values(snapOut.folders).reduce((n, f) => n + Object.keys(f.messages).length, 0)} message(s) total`);
+    // The resync-in-progress markers are spent ONLY by a committed snapshot:
+    // a folder this run resynced (marker from an earlier interrupted run, or
+    // stamped by this run's own resync op) keeps resync semantics until this
+    // point. A failed clear only costs one extra re-resync — fails safe.
+    let markersCleared = 0;
+    for (const name of committedFolders) {
+      if (survey.folders.get(name)?.resyncMarker || resyncMarked.has(name)) {
+        try {
+          // the folder's OWN delimiter (the store's current one belongs to
+          // the last surveyed folder — dirNameFor must map this folder)
+          await store.clearResyncMarker(name, survey.folders.get(name)?.delimiter);
+          markersCleared++;
+        }
+        catch (e) {
+          emitLog('sync', `resync marker clear FAILED for ${name} (${e?.message || e}) — the next run re-resyncs it`, 'warn');
+        }
+      }
+    }
+    if (markersCleared) {
+      emitLog('sync', `resync marker(s) cleared: ${markersCleared}`);
+    }
     // pending-pull journal prune, ONLY on a committed run: an entry is spent
     // when its folder's snapshot entry was (re)written this run AND the
     // committed snapshot now tracks its uid (the pull landed in K). A folder
@@ -3333,23 +3385,35 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       emitLog('sync',
         `${approvedPurges.length} local deletion(s) already approved by the client — server purge proceeds`);
     }
-    if (gatedPurges.length && typeof confirmPurge === 'function') {
-      let ok = false;
-      try {
-        ok = (await confirmPurge({ops: gatedPurges, describe: describeOp, count: gatedPurges.length})) === true;
+    if (gatedPurges.length) {
+      if (typeof confirmPurge === 'function') {
+        let ok = false;
+        try {
+          ok = (await confirmPurge({ops: gatedPurges, describe: describeOp, count: gatedPurges.length})) === true;
+        }
+        catch (e) {
+          emitLog('sync', `purge gate FAILED (${e?.message || e}) — server deletes declined`, 'warn');
+        }
+        if (!ok) {
+          planned.ops = planned.ops.filter(op =>
+            op.kind !== 'deleteServer' || op.approved === true);
+          summary.serverDeletes = planned.ops.filter(op => op.kind === 'deleteServer').length;
+          planned.__declinedPurges = (planned.__declinedPurges ?? 0) + gatedPurges.length;
+          emitLog('sync', `server purge declined for ${gatedPurges.length} message(s) — kept on the server`);
+        }
+        else {
+          emitLog('sync', `server purge confirmed for ${gatedPurges.length} message(s)`);
+        }
       }
-      catch (e) {
-        emitLog('sync', `purge gate FAILED (${e?.message || e}) — server deletes declined`, 'warn');
-      }
-      if (!ok) {
+      else {
+        // Fail closed: a destructive server delete with nobody to ask is
+        // dropped exactly like a declined prompt. A run without a purge
+        // gate must never mass-delete unattended.
         planned.ops = planned.ops.filter(op =>
           op.kind !== 'deleteServer' || op.approved === true);
         summary.serverDeletes = planned.ops.filter(op => op.kind === 'deleteServer').length;
-        summary.skipped += gatedPurges.length;
-        emitLog('sync', `server purge declined for ${gatedPurges.length} message(s) — kept on the server`);
-      }
-      else {
-        emitLog('sync', `server purge confirmed for ${gatedPurges.length} message(s)`);
+        planned.__declinedPurges = (planned.__declinedPurges ?? 0) + gatedPurges.length;
+        emitLog('sync', `no purge gate available — ${gatedPurges.length} server delete(s) declined`, 'warn');
       }
     }
     // Dir-drop gate: a local Maildir whose server folder is gone is only
@@ -3367,7 +3431,7 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       if (!ok) {
         planned.ops = planned.ops.filter(op => op.kind !== 'dropLocal');
         summary.droppedDirs = 0;
-        summary.skipped += drops.length;
+        planned.__declinedDrops = (planned.__declinedDrops ?? 0) + drops.length;
         emitLog('sync', `local dir drop declined for ${drops.length} dir(s) — kept on disk`);
       }
       else {
