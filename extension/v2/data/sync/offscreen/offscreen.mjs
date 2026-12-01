@@ -82,6 +82,18 @@
 // rejected keeps them, and the account object carries only the id/slug,
 // never the job's password.
 //
+// Every job that actually ran also settles exactly once as
+// 'sync-job-settled' {rid, kind, account:{id, slug}, dir, dirs, outcome,
+// reason} — the terminal report the enqueue ack cannot carry (the ack
+// answers at ENQUEUE, long before the run). outcome is 'ok' | 'failed' |
+// 'partial' (a scoped run with some failed member dirs). The scheduler
+// counts full-run strikes from it: a failed FULL run strikes the
+// account and a clean one wipes them, whoever submitted the run;
+// dry/scoped/discard outcomes never touch that bookkeeping. Jobs the
+// engine never enqueued (a Stop-window refusal, a bad request) and
+// merged-away rids settle nothing — the same rids the acceptance
+// broadcast already answers for.
+//
 // Every settled non-dry job ends with a 'sync-refresh' broadcast
 // {accountId, slug}: the writes happened here, so the open mail clients
 // refresh their folder tree and open folder on receipt. The same settled
@@ -1138,6 +1150,7 @@ async function reportPendingMoves(store, account, job = null) {
     }
     broadcast({
       type: 'sync-pending-dirs',
+      rid: job?.rid ?? null,
       accountId: account.id,
       slug: account.slug,
       dirs
@@ -1184,6 +1197,10 @@ function reportUnsynced(job, dirs) {
   }
   broadcast({
     type: 'sync-pending-dirs',
+    // the rid lets the scheduler count ONE strike per run even when a
+    // failing run reaches it as two reports (the handed-back dirs here +
+    // the interloper scan's own report below)
+    rid: job?.rid ?? null,
     accountId: job?.account?.id,
     slug: job?.account?.slug,
     dirs
@@ -1228,6 +1245,9 @@ async function withSession(job) {
   // the watcher's delivery binding for THIS session (hoisted: the finally
   // releases it on every exit path)
   let watchSession = null;
+  // the scoped run's failed member-dir count (hoisted: the terminal
+  // 'sync-job-settled' outcome needs it after the sync-dirs branch)
+  let failed = 0;
   try {
     // the stored gate preferences ride in the job: the headless defaults
     // follow them until this session ends (the last job's prefs stand)
@@ -1348,7 +1368,6 @@ async function withSession(job) {
         engineLog(dry ? 'dry' : 'sync', '(no dirs listed — nothing to sync)');
         return {started: true};
       }
-      let failed = 0;
       const failedDirs = [];   // member dirs to hand back to the dirty store
       for (const dir of dirs) {
         engineLog('system', `— ${label} · ${dir} —`, 'system');
@@ -1510,7 +1529,10 @@ async function withSession(job) {
         if (!(summary.finishedAt && !summary.failed)) {
           // the run failed: the dir's acceptance clear is undone — it
           // resyncs on the dirty cadence (a full 'sync' job re-marks
-          // nothing: dirsOfJob returns [] for it)
+          // nothing: dirsOfJob returns [] for it). The failure rides the
+          // terminal settled report too: a failed FULL run must not
+          // settle 'ok' and wipe its own strikes.
+          failed = 1;
           reportUnsynced(job, dirsOfJob(job));
         }
       }
@@ -1521,7 +1543,15 @@ async function withSession(job) {
     if (store && job.kind !== 'discard') {
       await reportPendingMoves(store, account, job);
     }
-    return {started: true};
+    // a scoped run with failed member dirs settles 'partial' (a full
+    // run that failed settles plain 'failed' — no per-dir partials
+    // there): the clean members count as done either way, the failed
+    // ones ride back through reportUnsynced above
+    return failed
+      ? {started: true,
+         reason: job.kind === 'sync-dirs' ? 'partial' : 'failed',
+         failed}
+      : {started: true};
   }
   catch (e) {
     engineLog('warn',
@@ -1577,6 +1607,38 @@ async function withSession(job) {
   }
 }
 
+/**
+ * The terminal per-job report: every job that actually ran settles
+ * exactly once, with its rid, scope and outcome. The enqueue ack predates
+ * the run, so this is the only message carrying HOW the job ended — the
+ * scheduler counts full-run strikes/wipes from it (kind 'sync' only),
+ * page trackers match their rid to unpin. Jobs never enqueued (a
+ * Stop-window refusal, a bad request) and merged-away rids settle
+ * nothing.
+ */
+function emitSettled(job, res) {
+  const started = !!(res && res.started !== false);
+  const reason = (res && res.reason) || null;
+  const outcome = !started
+    ? 'failed'                  // refused before it began (gate failure)
+    : reason === 'partial'
+      ? 'partial'               // scoped run: some member dirs failed
+      : reason
+        ? 'failed'              // no-bridge, session death, run failure
+        : 'ok';
+  broadcast({
+    type: 'sync-job-settled',
+    rid: job?.rid ?? null,
+    kind: job?.kind ?? null,
+    // the account rides as id/slug only — the password never broadcasts
+    account: {id: job?.account?.id ?? null, slug: job?.account?.slug ?? null},
+    dir: job?.dir ?? null,
+    dirs: job?.dirs ?? null,
+    outcome,
+    reason
+  });
+}
+
 /** the serial runner: one session at a time until the queue is empty */
 async function scheduleDrain() {
   if (draining) {
@@ -1589,7 +1651,7 @@ async function scheduleDrain() {
       const left = queue.length;
       activeJob = job;
       engineLog('queue', `starting ${describeJob(job)} (1 of ${left})`);
-      await withSession(job);
+      const res = await withSession(job);
       queue.shift();
       activeJob = null;
       emitJobs();
@@ -1603,6 +1665,9 @@ async function scheduleDrain() {
           slug: job.account?.slug ?? null
         });
       }
+      // the terminal report: the run is over, the outcome is known —
+      // rid, kind, scope and how it ended (see emitSettled)
+      emitSettled(job, res);
     }
   }
   catch (e) {

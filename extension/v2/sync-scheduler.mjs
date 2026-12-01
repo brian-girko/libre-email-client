@@ -31,12 +31,13 @@
 //            cadence — one skipped run (an unresolvable password, the
 //            browser offline) is retried by the NEXT alarm
 //            <sync.auto.fullInterval> seconds later (default 900),
-//            never remembered here. A FAILED run is: it counts one
-//            strike against the account, and the next alarm is pulled
+//            never remembered here. A FAILED run counts one strike
+//            against the account, and the next alarm is pulled
 //            forward to a short retry delay that doubles per
 //            consecutive failure, capped at the full cadence — a clean
-//            run (the engine's 'sync-synced' broadcast) wipes the
-//            strikes. Connectivity is part of the loop: an offline
+//            FULL run (the engine's terminal 'sync-job-settled'
+//            broadcast) wipes the strikes. Connectivity is part of the
+//            loop: an offline
 //            browser skips the submit (a doomed job would only burn
 //            the engine's connect timeout) and waits out its cadence —
 //            with one shortcut: a return from idle/locked (a real
@@ -68,15 +69,22 @@
 // uses, and the ONLY clear the scheduler's jobs get: no second wipe of
 // its own after the ack (a clear fired then would erase marks re-stamped
 // by edits submitted after acceptance — edits the in-flight job may
-// never cover). A run that later fails has its marks handed back by the
-// engine's 'sync-pending-dirs' reports, which re-arm the dirty alarm
-// here. Each such report counts as one strike against the
-// account: a dir whose pending state KEEPS failing (a core build without
-// the MOVE export, a wedged gate) would otherwise resubmit the same
-// doomed job every base delay forever, so consecutive strikes double the
-// delay up to the full cadence. Any clean run (the engine's
-// 'sync-synced' broadcast) wipes the strikes — recovery is instant and
-// one-off failures never back off.
+// never cover). That ack only says the job was ENQUEUED; how it ENDED
+// arrives later, on the engine's terminal 'sync-job-settled' broadcast
+// (one per run, rid included). A run that failed has its marks handed
+// back by the engine's 'sync-pending-dirs' reports, which re-arm the
+// dirty alarm here — each report counts one strike against the account,
+// and a single failing run's double report (the handed-back dirs + the
+// interloper scan) is deduped by rid, so one run counts once. A dir
+// whose pending state KEEPS failing (a core build without the MOVE
+// export, a wedged gate) would otherwise resubmit the same doomed job
+// every base delay forever, so consecutive strikes double the delay up
+// to the full cadence. Full-run strikes move ONLY on the settled
+// report: a failed FULL run (whoever submitted it) strikes the account,
+// a clean FULL run wipes them — a scoped sync-dirs run or a discard
+// says nothing about the full cadence's health and touches neither. Any
+// clean run's 'sync-synced' broadcast still wipes the PENDING strikes —
+// recovery is instant and one-off failures never back off.
 //
 // Alarms persist beyond the worker's lifetime; the registry does not.
 // On every boot the alarm set is reconciled against the registry and
@@ -297,6 +305,31 @@ function retryMs(baseMs, capMs, strikes) {
   return Math.min(baseMs * 2 ** Math.max(0, strikes - 1), capMs);
 }
 
+// One failing run can reach this module as TWO 'sync-pending-dirs'
+// broadcasts (the failed dirs reportUnsynced hands back, then the
+// post-run interloper scan's own report). The worker's marks are
+// idempotent (first stamp wins), but every report would bump the
+// pending strikes — one run doubling the backoff twice over. Reports
+// tagged with the job's rid count once; untagged ones (interface jobs
+// that ride no rid) count every time, as before.
+const PENDING_RIDS = new Map();   // rid → counted (insertion-ordered ring)
+const PENDING_RIDS_MAX = 64;
+
+/** records a report's rid; true when that rid already counted one */
+function pendingRidSeen(rid) {
+  if (typeof rid !== 'string' || !rid) {
+    return false;   // untagged report: never deduped
+  }
+  if (PENDING_RIDS.has(rid)) {
+    return true;
+  }
+  PENDING_RIDS.set(rid, true);
+  if (PENDING_RIDS.size > PENDING_RIDS_MAX) {
+    PENDING_RIDS.delete(PENDING_RIDS.keys().next().value);
+  }
+  return false;
+}
+
 /** whether an alarm name is one of ours (other modules' are untouched) */
 function isOurs(name) {
   return name.startsWith(DIRTY_PREFIX) || name.startsWith(FULL_PREFIX);
@@ -473,7 +506,7 @@ function jobDirty(alarm) {
     // no scheduler-side clear after the ack: the engine's acceptance
     // broadcast is the one clear path — a second wipe here would erase
     // marks re-stamped after acceptance
-    await submitJob({
+    const res = await submitJob({
       type: 'sync-job',
       rid: rid('dirs'),
       kind: 'sync-dirs',
@@ -489,6 +522,23 @@ function jobDirty(alarm) {
       ...(prefs ? {prefs} : {}),
       ...(ignores.length ? {ignores} : {})
     });
+    if (res.started === false) {
+      if (res.reason === 'stopping') {
+        // refused inside the Stop window: no acceptance broadcast, the
+        // marks keep their stamps — but THIS one-shot alarm is consumed.
+        // Re-arm one delay out so the marks' resync retries once the
+        // engine document is back (a fresh doc clears its stop flag).
+        await armDirty(acc.id, cfg.delayMs,
+          'dirty retry (stop window) ' + acc.id).catch(() => {});
+        return;
+      }
+      // any other refusal (bad-request) is permanent for this message —
+      // re-arming would loop: logged, marks stay, the next dirty report
+      // or the full cycle picks them up
+      dlog('scheduler', '[scheduler] dirty: job refused —',
+        res.reason || 'unknown reason', '— marks stay for',
+        acc.name || acc.id);
+    }
   });
   chain = task.catch(() => {});
   return task.catch(e =>
@@ -501,13 +551,17 @@ function jobDirty(alarm) {
  * THAT account's timer like a manual sync always has), then submit. A
  * skipped password — or an offline browser, where the job would only
  * burn the engine's connect timeout — retires the cycle right after the
- * re-arm; a FAILED run (the submit throws, or the engine settles the
- * job as failed) counts one strike and pulls the just-armed alarm
- * forward to the strike-backed retry delay (see fullRunFailed), so the
- * retry is minutes out, not a full cadence later. After an accepted run
+ * re-arm; a run that fails BEFORE it can be enqueued (the submit
+ * throws, or the engine refuses it inside the Stop window) counts one
+ * strike HERE and pulls the just-armed alarm forward to the
+ * strike-backed retry delay (see fullRunFailed). A run that fails
+ * LATER (a dead bridge, an IMAP connect failure, a session death)
+ * strikes through the engine's terminal 'sync-job-settled' broadcast
+ * instead — see the message listener — so the retry is minutes out,
+ * not a full cadence later, either way. After an accepted run
  * the account's whole dirty record leaves the store through the engine's
  * 'sync-request-accepted' broadcast ('sync' clears the whole account —
- * the full sync covers every dir); a clean run's 'sync-synced' broadcast
+ * the full sync covers every dir); a clean FULL run's settled report
  * wipes the strikes.
  * @param {string|{type:string}} tag the logNextRuns cause tag for the re-arm
  * @param {string} passValue the ALREADY-RESOLVED password — unresolved
@@ -542,11 +596,13 @@ async function submitFull(acc, cfg, tag, passValue) {
   // acceptance broadcast already wipes the account's whole dirty record
   // ('sync' clears every key spelling) — a second wipe here would erase
   // marks re-stamped after acceptance
-  // a run that settled failed (session death, a dead bridge, an IMAP
-  // connect failure) is a strike too: pull the just-armed cadence
-  // forward to the strike-backed delay
-  if (res.reason) {
-    await fullRunFailed(acc, cfg, tag, 'run ' + res.reason);
+  // the ack only carries a reason when the engine REFUSED the job
+  // (the Stop window, a bad request): nothing was enqueued, so no
+  // settled report will ever arrive for this rid — the strike happens
+  // HERE. A job that WAS enqueued reports its end on the terminal
+  // 'sync-job-settled' broadcast instead (see the message listener).
+  if (res.started === false && res.reason) {
+    await fullRunFailed(acc, cfg, tag, 'refused (' + res.reason + ')');
   }
 }
 
@@ -588,7 +644,7 @@ async function buildFullJob(acc, passValue) {
  * delay (RETRY_S doubled per consecutive strike, capped at the full
  * cadence) — a first failure retries in about a minute, a persistently
  * failing account settles back into the full-sync rhythm. The strikes
- * live in the FULL_STREAK_KEY store; a clean run's 'sync-synced'
+ * live in the FULL_STREAK_KEY store; a clean full run's 'sync-job-settled'
  * broadcast wipes them (see the message listener).
  */
 async function fullRunFailed(acc, cfg, tag, why) {
@@ -619,10 +675,13 @@ function setKeyBadge() {
 /**
  * The full alarm fired: resolve the account behind the alarm name and
  * hand the run to the sweep entry (a password failure marks the key
- * badge and retires this cycle — re-armed, retried next alarm).
+ * badge and retires this cycle — re-armed, retried next alarm). The
+ * tail goes back on the shared chain like every other submission: the
+ * next alarm's task must wait for THIS run to settle, not for the old
+ * tail it chained onto.
  */
 function jobFull(alarm) {
-  return chain.then(async () => {
+  const task = chain.then(async () => {
     const cfg = await settings();
     if (cfg.enabled && cfg.fullEnabled) {
       const id = alarm.name.slice(FULL_PREFIX.length);
@@ -652,6 +711,10 @@ function jobFull(alarm) {
       await dropAlarm(alarm.name);
     }
   });
+  chain = task.catch(() => {});
+  return task.catch(e =>
+    dlog('scheduler', '[scheduler] full alarm task failed:',
+      e?.message || e));
 }
 
 /**
@@ -956,10 +1019,17 @@ const booting = (async () => {
 // seed the new-account watch's known-id cache once boot has settled: a
 // registry read in the listener itself could race the very write that
 // fired it, while this snapshot is guaranteed older than any change
-// reported afterwards
+// reported afterwards — unless a change event fires while THIS read is
+// still in flight. Then the listener diffed and stored its own (fresher)
+// snapshot, and a late seed overwriting it could re-report a just-added
+// account as new on the next edit: the guard keeps the listener's value.
 let knownAccounts = null;
+let accountsDiffed = false;   // a change listener already diffed a snapshot
 booting.then(async () => {
-  knownAccounts = (await registry()).map(a => a.id);
+  const ids = (await registry()).map(a => a.id);
+  if (!accountsDiffed) {
+    knownAccounts = ids;
+  }
 }).catch(() => {});
 
 // An offline skip waits out its cadence by default; this pulls it
@@ -1113,6 +1183,7 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
       ? changes.accounts.newValue : [];
     await booting;
     const known = knownAccounts ?? (await registry()).map(a => a.id);
+    accountsDiffed = true;   // fresher than the boot seed: it must not overwrite
     knownAccounts = next.map(a => a.id);
     const added = next.filter(a => a?.id && !known.includes(a.id));
     if (!added.length) {
@@ -1172,7 +1243,7 @@ chrome.runtime.onMessage.addListener(msg => {
         const key = typeof msg.slug === 'string' && msg.slug
           ? msg.slug
           : (typeof msg.accountId === 'string' ? msg.accountId : null);
-        if (key) {
+        if (key && !pendingRidSeen(msg.rid)) {
           (async () => {
             await booting;
             const cfg = await settings();
@@ -1190,9 +1261,13 @@ chrome.runtime.onMessage.addListener(msg => {
       }
       return false;   // no response: dirty.mjs owns this message
     }
-    // a clean run anywhere in the extension: that account's pending-dirs
-    // AND failed-full-run strikes are wiped, so the next failing state
-    // starts from the base delay again — one-off failures never back off
+    // a clean run anywhere in the extension: that account's PENDING-dirs
+    // strikes are wiped, so the next failing state starts from the base
+    // delay again — one-off failures never back off. The FULL-run
+    // strikes are NOT touched here: a scoped sync-dirs run (one folder)
+    // and a discard broadcast this too, and neither says anything about
+    // the full cadence's health — full strikes move only on the
+    // engine's terminal 'sync-job-settled' report (see below).
     case 'sync-synced': {
       const id = typeof msg.accountId === 'string' && msg.accountId
         ? msg.accountId
@@ -1205,9 +1280,54 @@ chrome.runtime.onMessage.addListener(msg => {
           const acc = findAccount(await registry(), id);
           const keys = acc ? accountKeys(acc) : [id];
           await resetStreaks(keys, PENDING_STREAK_KEY);
-          await resetStreaks(keys, FULL_STREAK_KEY);
         })().catch(() => {});
       }
+      return false;
+    }
+    // the engine's terminal per-job report — one per job that actually
+    // ran (the enqueue ack predates the run, so this is the ONLY place a
+    // later failure surfaces). FULL runs move the full-run strikes,
+    // whoever submitted them: a failed full run is one strike against
+    // the account and pulls its next alarm forward to the strike-backed
+    // retry delay; a clean full run wipes them. Scoped, dry and discard
+    // outcomes never touch this bookkeeping — a discard's 'sync-synced'
+    // (finishedAt: null, the local copy is GONE) is not a clean full
+    // run either.
+    case 'sync-job-settled': {
+      if (msg.kind !== 'sync') {
+        return false;
+      }
+      const key = typeof msg.account?.id === 'string' && msg.account.id
+        ? msg.account.id
+        : (typeof msg.account?.slug === 'string' ? msg.account.slug : null);
+      if (!key) {
+        return false;
+      }
+      (async () => {
+        await booting;
+        const acc = findAccount(await registry(), key);
+        if (msg.outcome === 'ok') {
+          // clean full run: the strikes leave under both key spellings
+          await resetStreaks(acc ? accountKeys(acc) : [key],
+            FULL_STREAK_KEY);
+          return;
+        }
+        // a failed full run: one strike, and the account's next alarm
+        // pulled forward to the strike-backed retry delay. An account
+        // no longer in the registry has no alarm to pull (jobFull drops
+        // it when it fires) — skip.
+        if (!acc) {
+          return;
+        }
+        const cfg = await settings();
+        if (!cfg.enabled || !cfg.fullEnabled) {
+          return;   // the cadence is not ours anymore
+        }
+        await fullRunFailed(acc, cfg, 'settled ' + (msg.rid || 'full'),
+          'run ' + (msg.reason || 'failed'));
+      })().catch(e =>
+        dlog('scheduler', '[scheduler] settled run handling failed:',
+          e?.message || e));
       return false;
     }
     // a full-account run anywhere in the extension (a manual one from
