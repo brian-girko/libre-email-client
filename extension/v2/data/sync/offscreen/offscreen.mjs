@@ -861,10 +861,18 @@ function rechecking() {
   return recheckPromise;
 }
 
+// test-only handle source for recheckHandle (null = the real prepare)
+let gateOverride = null;
+
 async function recheckHandle() {
   // fresh per session: the per-origin cache would pin a stale verdict, and
-  // the verdict fields (raw/reason) keep feeding the log line below
-  const fs = await prepare('offscreen', {silent: true, fresh: true});
+  // the verdict fields (raw/reason) keep feeding the log line below.
+  // Test-only override (the no-bridge regression pins a run whose gate
+  // passes while the bridge round-trip fails — real handles can't do
+  // that under plain node): the run must still re-mark its scoped dirs
+  const fs = gateOverride
+    ? await gateOverride()
+    : await prepare('offscreen', {silent: true, fresh: true});
   const gate = fs.gate;
   // diagnosis channel: failures always log; granted only ever logs once
   if (!gate.ok || !pristineGrantLogged) {
@@ -1303,6 +1311,12 @@ async function withSession(job) {
           'the service worker did not provide a ws->tls bridge (refused or timed out)'),
         'warn'
       );
+      // nothing synced — the acceptance clears come back, same as the
+      // gate failure above: a run that never opened its store cannot be
+      // caught by the pending-move scan, so a scoped job's marks must
+      // ride back here. Full 'sync'/'discard' and dry runs are no-ops
+      // (dirsOfJob returns [] — the store is dir-level).
+      reportUnsynced(job, dirsOfJob(job));
       return {started: true, reason: 'no-bridge'};
     }
     refHeld = true;
@@ -1863,7 +1877,13 @@ export const _test = {
   peekQueue: () => queue.slice(),
   feedFsEvent,
   beginWatchSession,
-  endWatchSession
+  endWatchSession,
+  /** run one job's session directly (the drain loop's own call) */
+  withSession,
+  /** test-only: replace the handle re-check (null restores the real one) */
+  setGateOverride(fn) {
+    gateOverride = fn;
+  }
 };
 
 // prime the access state so a panel opening mid-queue sees a real verdict

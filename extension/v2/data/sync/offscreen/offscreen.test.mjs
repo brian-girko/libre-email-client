@@ -251,4 +251,55 @@ const ACC = {id: 'a1', slug: 'accA', host: 'imap.test', port: 993, user: 'u'};
   ok('the watcher feed is bound to its captured session (store persisted, engines not cross-fed)');
 }
 
+// ---- 8. a no-bridge abort re-marks a scoped job's dirty marks --------------
+//
+// The P1 the queue races above could not catch: a scoped job accepted on
+// the dirty cadence has its marks cleared at acceptance ('sync-request-
+// accepted' → the dirty store's clearJob). When the bridge round-trip then
+// fails or times out (bridgeEnsure's .catch → null), the early return ran
+// WITHOUT reportUnsynced — the store was never opened, so the pending-move
+// scan cannot re-mark either, and the run never throws (a clean return, no
+// catch). The dirs sat unmarked until the full cadence. Every other abort
+// path (gate failure, run failure, session death, Stop, drop) hands its
+// dirs back; the no-bridge return must too. A full 'sync'/'discard' job is
+// a no-op either way: dirsOfJob returns [] (the store is dir-level).
+
+{
+  // the gate passes (stubbed handles), the bridge round-trip fails
+  _test.setGateOverride(async () => ({gate: {ok: true}}));
+  const send = chrome.runtime.sendMessage;
+  chrome.runtime.sendMessage = msg =>
+    msg?.type === 'sync-bridge-ensure'
+      ? Promise.reject(new Error('bridge refused'))
+      : send(msg);
+
+  try {
+    const res = await _test.withSession({
+      rid: 'NB1', kind: 'sync-dir', dir: 'INBOX',
+      account: ACC, prefs: {purge: null, drop: null}
+    });
+    assert.deepEqual(res, {started: true, reason: 'no-bridge'},
+      'the job aborts as no-bridge (nothing started)');
+    const report = ofKind('sync-pending-dirs').at(-1);
+    assert.equal(report?.rid, 'NB1', 'the re-mark report carries the job\'s rid');
+    assert.deepEqual(report?.dirs, ['INBOX'],
+      'the scoped dir\'s acceptance clear is handed back to the dirty store');
+    assert.equal(report?.accountId, ACC.id, 'the report keys the account');
+
+    // a full run in the same abort re-marks nothing (dirsOfJob [])
+    const before = ofKind('sync-pending-dirs').length;
+    await _test.withSession({
+      rid: 'NB2', kind: 'sync', account: ACC, filters: null
+    });
+    assert.equal(ofKind('sync-pending-dirs').length, before,
+      'a full job\'s no-bridge abort re-marks nothing (dir-level store)');
+  }
+  finally {
+    chrome.runtime.sendMessage = send;
+    _test.setGateOverride(null);
+  }
+
+  ok('a no-bridge abort re-marks a scoped job\'s dirs (full jobs stay no-ops)');
+}
+
 console.log('offscreen.test: all assertions passed');
