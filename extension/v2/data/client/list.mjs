@@ -379,7 +379,10 @@ async function applyViewPrefs() {
   }
 }
 
-// active search state; null = normal folder view
+// active search state; null = normal folder view. Latched at the START of
+// runSearch — not after the results land: while the first scan is still
+// running, isSearching() must already be true (a background sync must not
+// supersede the scan) and clearSearch()/Escape must see it (and cancel it).
 let search = null; // {query, scope, dir}
 
 // True while search results (not the folder) are shown.
@@ -387,7 +390,9 @@ function isSearching() {
   return search !== null;
 }
 
-// Leave search mode and redraw the normal folder view.
+// Leave search mode and redraw the normal folder view. Since the state is
+// latched at search start, this also cancels a still-running scan: load()
+// bumps the token and aborts the scan's controller.
 async function clearSearch() {
   if (!search || !accountId || !dirName) {
     return;
@@ -611,6 +616,10 @@ async function runSearch(id, name, query, scope) {
   accountId = id;
   dirName = name;
   page = 0;   // a new query starts on its first page
+  // latch the search state BEFORE the scan runs (see the declaration): a
+  // failed scan keeps it latched, so the error screen's Retry re-runs the
+  // search and Escape/clearSearch can still leave it for the folder view
+  search = {query, scope};
   el.loading();
   try {
     const api = await getMailApi(id);
@@ -794,6 +803,20 @@ function init(element) {
   el.addEventListener('refresh', async () => {
     // toolbar refresh = re-render the mails view from the disk truth only
     if (accountId && dirName) {
+      load(accountId, dirName);
+    }
+  });
+  // the error screen's Retry button (list-view dispatches 'retry'): re-run
+  // whatever failed — the folder load, or the search whose scan errored
+  // (its state stays latched while the error screen shows)
+  el.addEventListener('retry', () => {
+    if (!accountId || !dirName) {
+      return;
+    }
+    if (search) {
+      runSearch(accountId, dirName, search.query, search.scope);
+    }
+    else {
       load(accountId, dirName);
     }
   });

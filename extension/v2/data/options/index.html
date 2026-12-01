@@ -93,7 +93,10 @@
         <label class="check">
           <input type="checkbox" id="f-scheduler-debug"> Debug sync scheduler (alarms, sweeps)
         </label>
-        <p class="hint">Bridge debug applies when the built-in bridge (re)starts; in external mode the external server does its own logging. Offscreen and scheduler logs print in the service worker's console.</p>
+        <label class="check">
+          <input type="checkbox" id="f-fsevents-debug"> Debug fs-event router (per-event view routing)
+        </label>
+        <p class="hint">Bridge debug applies when the built-in bridge (re)starts; in external mode the external server does its own logging. Offscreen and scheduler logs print in the service worker's console; fs-event traces print in the mail client page's console.</p>
       </fieldset>
       <fieldset>
         <legend>Email list</legend>

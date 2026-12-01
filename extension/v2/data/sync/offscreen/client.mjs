@@ -309,16 +309,6 @@ export function createClient(settings, deps = {}) {
   // contract.
   run.mutation = fn => run(fn, {mutation: true});
 
-  async function needOpenDir(name) {
-    if (selected === name) {
-      return status;
-    }
-    const st = await run(api => api.openDir(name));
-    selected = name;
-    status = st;
-    return st;
-  }
-
   return {
     /** boots bridge+wasm+session if needed; idempotent */
     connect() {
@@ -458,7 +448,9 @@ export function createClient(settings, deps = {}) {
       }
       // one batched UID FETCH when the core provides it (it rides the
       // normal call ceiling and the rebuild-once retry of run()); null =
-      // core predates the export — detected before any network round trip
+      // core predates the export — readFiles() itself answers null for
+      // that (the method always exists, so typeof cannot detect it), and
+      // it answers BEFORE any network round trip
       const batched = await run(async api => (
         typeof api.readFiles === 'function' ? api.readFiles(list) : null
       ));
@@ -567,16 +559,6 @@ export function createClient(settings, deps = {}) {
     /** IMAP search rendered as conversations (ThreadSummary[] with dir tags) */
     async search(query, {dir, allFolders} = {}) {
       return run(api => api.search({dir, query, allFolders}));
-    },
-
-    /** unread/total sweep across folders; after it the open dir is restored */
-    async folderCounts(onProgress) {
-      const keep = selected;
-      const out = await run(api => api.listDirCounts(onProgress));
-      if (keep) {
-        await needOpenDir(keep);
-      }
-      return out;
     },
 
     /** LOGOUT on the server, then drops the stack (the ws->tls endpoint is

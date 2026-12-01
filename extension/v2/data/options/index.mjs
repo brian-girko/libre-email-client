@@ -48,6 +48,7 @@ const badgeDebugEl = document.getElementById('f-badge-debug');
 const offscreenDebugEl = document.getElementById('f-offscreen-debug');
 const bridgeDebugEl = document.getElementById('f-bridge-debug');
 const schedulerDebugEl = document.getElementById('f-scheduler-debug');
+const fsEventsDebugEl = document.getElementById('f-fsevents-debug');
 const pageSizeEl = document.getElementById('f-page-size');
 const flaggedTopEl = document.getElementById('f-flagged-top');
 const syncPrefetchEl = document.getElementById('f-sync-prefetch');
@@ -724,6 +725,7 @@ async function loadGlobalPrefs() {
     'offscreen.debug': false,
     'bridge.debug': false,
     'scheduler.debug': false,
+    'fsEvents.debug': false,
     'ui.mailPageSize': 50,
     'ui.mailFlaggedTop': false,
     'mail.syncPrefetch': 'all',
@@ -748,6 +750,7 @@ async function loadGlobalPrefs() {
   offscreenDebugEl.checked = !!res['offscreen.debug'];
   bridgeDebugEl.checked = !!res['bridge.debug'];
   schedulerDebugEl.checked = !!res['scheduler.debug'];
+  fsEventsDebugEl.checked = !!res['fsEvents.debug'];
   pageSizeEl.value = res['ui.mailPageSize'];
   flaggedTopEl.checked = !!res['ui.mailFlaggedTop'];
   syncPrefetchEl.value = ['all', 200, 50, 20].map(String).includes(String(res['mail.syncPrefetch']))
@@ -835,6 +838,7 @@ saveGlobalBtn.addEventListener('click', async () => {
     'offscreen.debug': offscreenDebugEl.checked,
     'bridge.debug': bridgeDebugEl.checked,
     'scheduler.debug': schedulerDebugEl.checked,
+    'fsEvents.debug': fsEventsDebugEl.checked,
     'ui.mailPageSize': pageSize,
     'ui.mailFlaggedTop': flaggedTopEl.checked,
     'mail.syncPrefetch': ['all', 200, 50, 20].map(String).includes(syncPrefetchEl.value)

@@ -10,11 +10,13 @@
 // folders(), close, release. The offscreen document works exactly like
 // before and never hears about probes.
 //
-// The bridge ref uses its OWN key ('folders-probe') — bridge refs are a Set
-// of keys, so a probe can never collide with (or release) a sync run's
-// 'sync' ref. External mode answers the url directly and the release is a
-// harmless no-op. Nothing here reads or writes storage; the caller owns
-// both the account fields and the ignore list.
+// The bridge ref uses its OWN key ('folders-probe') — bridge refs are
+// counted per key, so a probe can never collide with (or release) a sync
+// run's 'sync' ref, and two concurrent probes of the same key each hold
+// their own count (one's release cannot detach under the other). External
+// mode answers the url directly and the release is a harmless no-op.
+// Nothing here reads or writes storage; the caller owns both the account
+// fields and the ignore list.
 //
 // The derived hierarchy delimiter is broadcast like a run's summary would
 // be (sync-delimiter → sync.delimiter.<id>): a pre-sync probe stamps the

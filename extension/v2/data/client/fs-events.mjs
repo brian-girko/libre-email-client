@@ -50,6 +50,27 @@ import {onFsEvent} from '/core/fs.mjs';
 const DELAY_MS = 150;     // trailing edge: one reconcile per event burst
 const MAX_WAIT_MS = 1000; // forced fire mid-burst (progressive sync updates)
 
+// Debugging: the per-event classification trace prints only while the
+// options page's fs-event switch ('fsEvents.debug') is on. The flag is read
+// FRESH but cached for a few seconds — a sync burst fires hundreds of
+// events and one storage.get per event would be its own flood; a checkbox
+// flip still lands within the cache's lifetime.
+const DEBUG_TTL = 5000;
+let debugCache = {on: false, at: 0};
+function debugOn() {
+  const now = Date.now();
+  if (now - debugCache.at < DEBUG_TTL) {
+    return Promise.resolve(debugCache.on);
+  }
+  debugCache.at = now;
+  return chrome.storage.local.get('fsEvents.debug')
+    .then(res => {
+      debugCache.on = res['fsEvents.debug'] === true;
+      return debugCache.on;
+    })
+    .catch(() => false);
+}
+
 /**
  * Classifies one fs-event against the client's current account and open
  * dir. Pure — no chrome, no DOM — so tests can drive it directly.
@@ -268,10 +289,16 @@ function route(msg) {
   const who = verdict.match === 'mine' ? 'mine'
     : verdict.match === 'unselected' ? 'no account selected'
     : `other account (${verdict.slug ?? '?'})`;
-  console.log(`[fs-event] ${msg.origin ?? '?'} · ${msg.operation} · ${route_} · ${who}` +
-    (verdict.calls.length
-      ? ` · would call: ${verdict.calls.join(', ')}`
-      : ` · none (${verdict.note})`));
+  // fire-and-forget: the trace must never gate (or break) the routing
+  debugOn().then(on => {
+    if (!on) {
+      return;
+    }
+    console.log(`[fs-event] ${msg.origin ?? '?'} · ${msg.operation} · ${route_} · ${who}` +
+      (verdict.calls.length
+        ? ` · would call: ${verdict.calls.join(', ')}`
+        : ` · none (${verdict.note})`));
+  }).catch(() => {});
   if (verdict.match !== 'mine') {
     // non-mine events drive ONLY the accounts-view op (an account dir
     // appearing/disappearing matters with this page showing any account);

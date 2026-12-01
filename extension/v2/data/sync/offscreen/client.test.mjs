@@ -267,6 +267,23 @@ for (const [label, drive, send] of [
     'the lane fallback returns every requested uid in input order');
 }
 
+// ---- readMails: readFiles answering null (old core) falls back, no rebuild -
+{
+  // The core contract: readFiles() always exists but resolves null on a
+  // build without the fetch_messages export. The old code threw there,
+  // which run() answered with a full teardown + rebuild + re-SELECT before
+  // rethrowing — the per-message fallback never ran.
+  const factory = mockApi({});
+  factory.api.readFiles = async () => null;
+  const client = createClient(settings, {createMailApi: factory});
+  await client.readDir('INBOX');
+  const mails = await client.readMails([1, 2, 3]);
+  assert.deepEqual(mails.map(m => m.uid), [1, 2, 3],
+    'a null readFiles (unsupported core) falls back to the lanes');
+  assert.equal(factory.api.calls.connect ?? 0, 1,
+    'the fallback must not burn a stack rebuild (the old throw did)');
+}
+
 // ---- readMails: a partial failure is never silently returned ---------------
 {
   // per-uid determinism: a shared script queue would be racy across lanes

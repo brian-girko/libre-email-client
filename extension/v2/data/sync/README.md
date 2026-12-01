@@ -201,8 +201,9 @@ the folder list from the SERVER with a one-off IMAP session
 (`data/sync/client/folders-probe.mjs`): the page imports the facade
 `createClient` directly (the documented page-side path), acquires the
 bridge under its own `folders-probe` ref key (`bridge-acquire` /
-`bridge-release` — refs are a Set of keys, a probe can never collide
-with a run's `sync` ref), lists the mailboxes and tears everything down.
+`bridge-release` — refs are counted per key, a probe can never collide
+with a run's `sync` ref and concurrent probes each hold their own
+count), lists the mailboxes and tears everything down.
 The offscreen document is deliberately NOT involved — it works exactly
 like before. The derived hierarchy delimiter is broadcast like a run's
 summary (`sync-delimiter`), stamping `sync.delimiter.<id>` before the
@@ -326,7 +327,6 @@ const info = await mail.info();  // {account, secure, dirs, status, selected}
 | `deleteMail(uids)` | STORE `\Deleted` + purge (when the core build exports expunge) |
 | `moveMail(uids, mailbox)` | MOVE/COPY+delete into another maildir |
 | `search(query, {dir, allFolders})` | server-side SEARCH, threaded output |
-| `folderCounts(onProgress)` | per-folder unread/total sweep |
 | `currentDir()` | the SELECTed dir or `null` |
 | `close()` | LOGOUT + bridge teardown; the client is spent afterwards |
 

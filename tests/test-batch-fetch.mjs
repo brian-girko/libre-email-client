@@ -46,6 +46,7 @@ const api = await createMailApi({
 let n = 0;
 const ok = (msg) => console.log(`  ✓ ${msg} (${++n})`);
 
+let mail = null;
 try {
   await api.connect();
   await api.openDir('INBOX');
@@ -80,7 +81,7 @@ try {
     arrayBuffer: async () => wasmBytes.buffer.slice(0, wasmBytes.byteLength)
   });
   const {createClient} = await import('../extension/v2/data/sync/offscreen/client.mjs');
-  const mail = createClient({
+  mail = createClient({
     host: '127.0.0.1', port: imap.port, secure: false,
     user: 'testuser', pass: 'testpass', bridgeUrl: bridge.url,
   });
@@ -105,6 +106,13 @@ try {
 }
 finally {
   await api.close().catch(() => {});
+  // the facade holds a live ws to the bridge: on a failed assertion the
+  // try-block close never ran, and an open socket would hang the process
+  // after the failure instead of letting it exit with the error
+  if (mail) {
+    await mail.close().catch(() => {});
+  }
+  await bridge.close();
   imap.close();
 }
 

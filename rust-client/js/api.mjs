@@ -266,11 +266,11 @@ function decodeMimeWords(input) {    if (!input || input.indexOf('=?') === -1) r
  *   newest thread first).
  * @property {(uid: number) => Promise<Uint8Array>} readFile one FETCH per call,
  *   raw RFC822 bytes of a single message.
- * @property {(uids: number[]) => Promise<Array<{uid: number, raw: Uint8Array}>>} readFiles
+ * @property {(uids: number[]) => Promise<Array<{uid: number, raw: Uint8Array}>|null>} readFiles
  *   one batched UID FETCH for a whole uid set (raw RFC822 per row); uids
- *   the server no longer holds are absent. Throws on cores without the
- *   fetch_messages export (the facade feature-detects and falls back to
- *   the per-message readFile path).
+ *   the server no longer holds are absent. Resolves null on cores without
+ *   the fetch_messages export — the per-message fallback signal for the
+ *   sync facade's readMails (never a throw).
  * @property {(uids: number[], addFlags: string[], removeFlags: string[]) => Promise<void>} setFlags
  *   UID STORE on the selected dir; adds/removes IMAP flags (e.g. "\\Seen").
  * @property {(uids: number[], mailbox: string) => Promise<void>} moveTo UID MOVE
@@ -717,15 +717,19 @@ export async function createMailApi(cfg) {
          * set — the sync facade's readMails bulk pull, instead of N
          * FIFO-serialized single fetches. Each row is `{uid, raw}` (raw
          * RFC822 bytes); uids the server no longer holds are simply absent
-         * (a UID FETCH never errors on a vanished uid). Cores without the
-         * fetch_messages export throw — the facade feature-detects this
-         * and falls back to the per-message path.
+         * (a UID FETCH never errors on a vanished uid). Resolves null —
+         * NOT a throw — when the core build lacks the fetch_messages
+         * export: the method always exists (the facade's
+         * `typeof api.readFiles` probe cannot tell), so null is the
+         * feature-detect answer that lets readMails fall back to the
+         * per-message path instead of burning run()'s rebuild-once retry
+         * on a guaranteed failure.
          */
         async readFiles(uids) {
             assertConnected();
             if (!selected) throw new Error('openDir() first');
             if (typeof client.fetch_messages !== 'function') {
-                throw new Error('readFiles: mail core build does not support batched fetch (fetch_messages export missing)');
+                return null;   // core predates the batched export
             }
             const set = [...new Set((Array.isArray(uids) ? uids : [])
                 .map(Number).filter(Number.isFinite))]

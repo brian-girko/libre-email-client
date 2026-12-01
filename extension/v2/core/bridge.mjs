@@ -5,8 +5,10 @@
 // (the offscreen sync engine receives the ready ws:// url from the worker).
 //
 // The bridge is shared: any number of modules (two different sync jobs, the
-// mail client, ...) may hold a ref at the same time and still get the same
-// sandbox server. A ref is just a string key:
+// mail client, concurrent folder probes, ...) may hold a ref at the same
+// time and still get the same sandbox server. A ref is a COUNTED string key
+// — every acquire(key) adds one, every release(key) drops one, so two
+// holders of the SAME key (two probes racing) each need their own release:
 //
 //   const {url} = await acquire('sync-a');   // boots it on the first ref
 //   ...
@@ -38,7 +40,7 @@ const GRACE_MS = 30000;         // last-ref grace before the sandbox detach
 
 let bridge = null;            // {url, detach} while alive
 let booting = null;           // Promise while boot is in flight
-let refs = new Set();         // live ref keys
+let refs = new Map();         // key -> live ref count
 let graceTimer = null;        // pending drop after the last release
 
 function cancelGrace() {
@@ -71,9 +73,7 @@ async function boot() {
 
 /** one shared bridge, count of refs decides its lifetime */
 async function acquire(key = 'default') {
-  if (!refs.has(key)) {
-    refs.add(key);
-  }
+  refs.set(key, (refs.get(key) ?? 0) + 1);
   cancelGrace();              // anything re-acquiring cancels the teardown
   if (bridge) {
     return {ok: true, url: bridge.url};
@@ -90,8 +90,12 @@ async function acquire(key = 'default') {
 
 /** the last live ref dropped → schedule the teardown after the grace */
 async function release(key = 'default') {
-  if (refs.has(key)) {
-    refs.delete(key);
+  const n = refs.get(key) ?? 0;
+  if (n <= 1) {
+    refs.delete(key);         // the last holder (or a stray release) — gone
+  }
+  else {
+    refs.set(key, n - 1);     // a same-key holder is still live
   }
   if (refs.size > 0) {
     return true;
