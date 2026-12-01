@@ -42,6 +42,7 @@
 import {loadSnapshot, saveSnapshot} from './snapshot.mjs';
 import {loadTombstones as loadTombstoneList, updateTombstones, tombKey, tombstoneEntry} from './tombstones.mjs';
 import {loadPendingPulls as loadPendingPullList, updatePendingPulls as updatePendingPullList, pullKey, pendingPullEntry} from './pending-pulls.mjs';
+import {loadPendingAppends as loadPendingAppendList, addPendingAppends as addPendingAppendList, clearPendingAppends as clearPendingAppendList} from './pending-appends.mjs';
 
 const FLAG_LETTERS = new Map([
   ['\\Seen', 'S'],
@@ -927,6 +928,45 @@ export class MaildirStore {
       return {entries: kept, changed: removed > 0};
     });
     return removed;
+  }
+
+  /**
+   * The account's pending-append journal (<slug>/.pending-appends.json):
+   * messages this engine APPENDed in runs that never committed. Written
+   * before each upload is dispatched, consulted by the plan's mining gate
+   * and the local-born classifier before any re-append is planned, pruned
+   * by the engine at commit time. Missing → []; an unreadable or malformed
+   * journal throws (after the previous commit's .bak failed to recover it)
+   * so a sync fails closed instead of re-uploading a duplicate — see
+   * ./pending-appends.mjs for why it exists.
+   * @returns {Promise<object[]>}
+   */
+  async loadPendingAppends() {
+    return loadPendingAppendList(this.fs, this.account);
+  }
+
+  /**
+   * Merges entries into the pending-append journal in one serialized
+   * transaction (keyed by folder/msgid — a re-append of the same content
+   * replaces the earlier entry: the fresh attempt's epoch and timestamp
+   * are the truth).
+   * @param {object[]} entries {folder, msgid, uidvalidity?, at?}
+   * @returns {Promise<number>} entries merged
+   */
+  async addPendingAppends(entries) {
+    return addPendingAppendList(this.fs, this.account, entries);
+  }
+
+  /**
+   * Removes pending-append journal entries in one serialized transaction.
+   * With no predicate the whole list is cleared; with one, an entry the
+   * predicate accepts is removed (the sync engine's commit-time prune
+   * keeps everything it could not resolve).
+   * @param {(entry: object) => boolean} [removeFn]
+   * @returns {Promise<number>} entries removed
+   */
+  async clearPendingAppends(removeFn = null) {
+    return clearPendingAppendList(this.fs, this.account, removeFn);
   }
 
   /** {dir,tmp,new,cur} paths, created on demand */

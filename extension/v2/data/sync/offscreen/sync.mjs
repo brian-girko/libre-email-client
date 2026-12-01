@@ -506,6 +506,32 @@ export function createSync(mail, store, {account = null, log = console.log, onPr
     }
   }
 
+  // ---- pending appends: this engine's own uncommitted uploads ------------
+  // The journal (.pending-appends.json) is written BEFORE each APPEND is
+  // dispatched, so a run that dies after the upload (before its snapshot
+  // commit) leaves the next run a durable record of the content identity
+  // it pushed. The in-run facade never replays an ambiguous APPEND, but
+  // that guard cannot see across runs: the landed copy is a fresh uid the
+  // snapshot does not know, and the local-born classifier would re-plan
+  // the upload (append is tier 4, pull is tier 8 — the duplicate would go
+  // out BEFORE the canonical copy). Loaded once per plan; folders holding
+  // intents force the mining pass so their fresh uids are hash-matched
+  // against the intents (the survey's ENVELOPE alone cannot identify
+  // headerless mail); the commit prunes entries it resolved. A damaged
+  // journal throws: failing the run is safer than re-uploading a
+  // duplicate (the store falls back to the previous commit's .bak first —
+  // see pending-appends.mjs).
+  const appendIntents = new Map();   // `${folder}/${msgid}` → entry
+  async function loadPendingAppends() {
+    appendIntents.clear();
+    for (const e of await store.loadPendingAppends()) {
+      if (e && typeof e.folder === 'string' && e.folder &&
+          typeof e.msgid === 'string' && e.msgid) {
+        appendIntents.set(`${e.folder}/${e.msgid}`, e);
+      }
+    }
+  }
+
   /**
    * Persist the pending-pull journal records for uids whose files are
    * ABOUT to land or adopt a fresh identity — the pull chunks, the
@@ -543,6 +569,45 @@ export function createSync(mail, store, {account = null, log = console.log, onPr
       msgid: msgid ?? null,
       at: new Date().toISOString()
     })));
+  }
+
+  /**
+   * Persist the pending-append journal record for an APPEND about to be
+   * dispatched: {folder, uidvalidity, msgid, at} — the message's content
+   * identity (parsed Message-ID, or the sha256-of-raw fallback for
+   * headerless mail) plus the folder's SELECT epoch at append time. The
+   * in-run facade never replays an ambiguous APPEND, but a run that dies
+   * AFTER the upload (before its snapshot commit) leaves the landed copy
+   * as a fresh uid no committed record vouches for — this record is the
+   * next run's cross-run memory: its mining pass hash-matches the folder's
+   * fresh uids against it and the local-born classifier drops the
+   * duplicate instead of re-uploading.
+   *
+   * FAILS CLOSED, like journalPulls: a record that cannot be persisted —
+   * or that could never be recognized later (a null msgid or uidvalidity
+   * cannot match the reconciliation) — must abort the append BEFORE it
+   * lands. The failed-op accounting holds the snapshot back and the next
+   * run re-plans; landing unjournaled appends would reopen exactly the
+   * duplicate-upload bug the journal exists to prevent.
+   * @param {string} folder the upload target
+   * @param {string|null} msgid the appended message's content identity
+   * @param {number|null} uidvalidity the folder's SELECT epoch at append time
+   */
+  async function journalAppends(folder, msgid, uidvalidity) {
+    if (!msgid) {
+      throw new Error(`pending-append journal for ${folder}: no msgid — ` +
+        `the upload could never be reconciled, it must not land`);
+    }
+    if (uidvalidity == null) {
+      throw new Error(`pending-append journal for ${folder}: no uidvalidity — ` +
+        `the upload could never be reconciled, it must not land`);
+    }
+    await store.addPendingAppends([{
+      folder,
+      msgid,
+      uidvalidity,
+      at: new Date().toISOString()
+    }]);
   }
 
   async function select(name, {force = false} = {}) {
@@ -998,6 +1063,11 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       emitLog('plan',
         `uncommitted pulls: ${pullOrphans.size} message(s) from a failed run — their files are never re-uploaded`);
     }
+    await loadPendingAppends();
+    if (appendIntents.size) {
+      emitLog('plan',
+        `uncommitted appends: ${appendIntents.size} upload(s) from a failed run — their landed copies are verified before anything re-uploads`);
+    }
     const {snap, folders, allFolders = []} = survey;
     // Star-color keywords diff like any standard flag. Once a server proves
     // it rejects keyword STOREs (flagsServer exec records starKeywords:false
@@ -1280,6 +1350,20 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
         }
       }
     }
+    // folders holding this engine's own UNCOMMITTED APPEND intents (see the
+    // pending-appends journal): a run that died after its upload left the
+    // landed copy as a fresh uid no committed record vouches for, and the
+    // local-born classifier would re-plan the upload. Mining the folder's
+    // fresh uids gives their identities to `newIds`, so a mined msgid that
+    // matches an intent proves the landed copy — the classifier purges the
+    // local file instead of re-appending. It costs nothing in the steady
+    // case (no intents → no forced mining).
+    const intentMsgids = new Map();   // folder → Set(msgid)
+    for (const e of appendIntents.values()) {
+      if (folders.has(e.folder)) {
+        (intentMsgids.get(e.folder) ?? intentMsgids.set(e.folder, new Set()).get(e.folder)).add(e.msgid);
+      }
+    }
     let adoptedTotal = 0;
     for (const F of folders.values()) {
       const fresh = !F.resync && !F.localMissing
@@ -1299,19 +1383,26 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       // bytes, guard uids adopt the survey's ENVELOPE msgid when it has one
       const healSet = new Set(heal ?? []);
       const guard = !moveCandidates && moveHolders.has(F.name);
+      // the append-intent verification (pending-appends journal above):
+      // fresh uids of a folder holding uncommitted append intents join the
+      // mine the same way — a survey ENVELOPE id is only trusted when it
+      // matches a known intent (an unrelated uid's identity proves
+      // nothing about OUR upload; the intent's own hash needs the raw)
+      const intentGuard = !moveCandidates && intentMsgids.has(F.name);
       const mineSet = new Set(moveCandidates ? fresh : healSet);
-      if (guard) {
+      if (guard || intentGuard) {
         for (const uid of fresh) {
           mineSet.add(uid);
         }
       }
+      const intents = intentMsgids.get(F.name);
       const mine = [...mineSet]
         .filter(uid => {
-          if (healSet.has(uid) || (!moveCandidates && !guard)) {
+          if (healSet.has(uid) || (!moveCandidates && !guard && !intentGuard)) {
             return true;   // the heal path always verifies against the raw bytes
           }
           const surveyId = F.server.get(uid)?.msgid;
-          if (surveyId) {
+          if (surveyId && (!intentGuard || intents.has(surveyId))) {
             adopted.set(surveyId, uid);
             return false;
           }
@@ -1337,6 +1428,7 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
     }
     if (!moveCandidates && [...folders.values()].some(F =>
       !F.resync && !F.localMissing && !moveHolders.has(F.name) &&
+      !intentMsgids.has(F.name) &&
       [...F.server.keys()].some(uid =>
         !F.last?.messages?.[uid] && !healUids.get(F.name)?.has(uid)))) {
       emitLog('mining', 'skipped: no possible server-side moves; new messages go straight to pulls');
@@ -1411,19 +1503,34 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
     const messagesOf = (F) => F.last?.messages ?? {};
 
     /** msgids the server currently serves in one folder: snapshot rows
-     *  carrying an identity plus the this-run mined identities. Covers the
-     *  same-folder duplicate checks (classifier + final sweep); cross-folder
-     *  coverage comes from msgidServedElsewhere inside classifyLocalBorn. */
+     *  carrying an identity, the survey rows' own ENVELOPE identities, and
+     *  the this-run mined identities. The ENVELOPE ids cover the fresh-uid
+     *  rows mining never touched (no server-side move possible, no
+     *  replayable markers, no append intents): an APPEND that landed in a
+     *  crashed earlier run is a fresh uid whose identity the next run must
+     *  see HERE, or the local-born classifier re-plans the upload and the
+     *  duplicate goes out before the canonical pull (tier 4 vs tier 8).
+     *  Covers the same-folder duplicate checks (classifier + final sweep);
+     *  cross-folder coverage comes from msgidServedElsewhere inside
+     *  classifyLocalBorn. */
     function serverIdsFor(name) {
       const F = folders.get(name);
       const serverIds = new Set();
       if (!F) {
         return serverIds;
       }
-      for (const uid of F.server) {
+      for (const uid of F.server.keys()) {
         const kMsgid = messagesOf(F)[uid]?.msgid;
         if (kMsgid) {
           serverIds.add(kMsgid);
+        }
+        // the survey row's own identity — the ENVELOPE message-id the
+        // summaries fetch already carried across the wire (null on older
+        // cores or headerless mail). Mining already adopts it for fresh
+        // uids (see the mining gate), so this is the same trust level.
+        const sMsgid = F.server.get(uid)?.msgid;
+        if (sMsgid) {
+          serverIds.add(sMsgid);
         }
       }
       for (const id of newIds.get(name)?.keys() ?? []) {
@@ -1438,9 +1545,10 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
      *  of the row under reconciliation.
      *  Snapshot msgids can be null (a size-adopted message, an interrupted
      *  older run): a server row whose snapshot identity is missing falls
-     *  back to the identity of its canonical LOCAL file — the copy on disk
-     *  is the same message the server serves, so a pending-move file that
-     *  matches it must be purged as stale, not left unmatched forever. */
+     *  back to the row's survey ENVELOPE identity, then to the identity of
+     *  its canonical LOCAL file — the copy on disk is the same message the
+     *  server serves, so a pending-move file that matches it must be purged
+     *  as stale, not left unmatched forever. */
     const localIdCache = new Map();   // `${folder}/${uid}` → msgid (this plan)
     const fileIdAt = async (name, uid) => {
       const key = `${name}/${uid}`;
@@ -1461,6 +1569,7 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
             continue;
           }
           if (messagesOf(F)[uid]?.msgid === msgid ||
+            row?.msgid === msgid ||
             (newIds.get(name)?.get(msgid) === uid && row)) {
             return {folder: name, uid};
           }
@@ -1471,7 +1580,7 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       for (const [name, F] of folders) {
         for (const uid of F.server.keys()) {
           const key = `${name}/${uid}`;
-          if (key === skip || messagesOf(F)[uid]?.msgid) {
+          if (key === skip || messagesOf(F)[uid]?.msgid || F.server.get(uid)?.msgid) {
             continue;
           }
           if (await fileIdAt(name, uid) === msgid) {
@@ -2769,11 +2878,19 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
           case 'append': {
             // The facade never replays an ambiguous APPEND (a post-dispatch
             // failure is rethrown tagged, not retried — see client.mjs's
-            // replayDecision), so reaching removeMessage below means the
-            // upload is CONFIRMED. An ambiguous failure keeps the file: the
-            // snapshot stays uncommitted, the next run re-classifies under
-            // fresh server truth and its Message-ID dedup drops the re-plan
-            // when the first append already landed.
+            // replayDecision), so reaching the upload below means the
+            // upload is CONFIRMED in-run. But the cross-run half needs its
+            // own memory: a run that dies after the upload (before the
+            // snapshot commit) leaves the landed copy as a fresh uid the
+            // snapshot does not know, and the next run's local-born
+            // classifier would re-plan the upload — append is tier 4, pull
+            // is tier 8, so the duplicate would go out BEFORE the
+            // canonical copy. The append intent (written BEFORE dispatch,
+            // fails closed — see journalAppends) is what the next run
+            // hash-matches the fresh uids against; its Message-ID dedup
+            // (the survey ENVELOPE) covers the rest.
+            await journalAppends(op.folder, op.msgid ?? null,
+              survey.folders.get(op.folder)?.uidvalidity ?? null);
             const raw = await store.readFile(op.entry);
             await select(op.folder, {force: true});
             await mail.uploadMail(op.folder, raw, op.flags ?? []);
@@ -3420,6 +3537,32 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
     }
     if (journalCleared) {
       emitLog('sync', `pending-pull journal: ${journalCleared} committed pull(s) cleared`);
+    }
+    // pending-append journal prune, ONLY on a committed run: an entry is
+    // spent when its folder's snapshot entry was (re)written this run on
+    // the SAME epoch AND the committed snapshot now tracks its msgid — the
+    // appended copy was pulled and recorded (the pull's msgidOf derives the
+    // identical sha256 for headerless mail). A folder this run never
+    // rewrote keeps every entry — the appended copy is still an
+    // uncommitted orphan the next run must reconcile — and so does an
+    // identity the snapshot lost mid-run (a third-party expunge between
+    // this run's upload and its commit): the intent survives so the next
+    // run either proves the landed copy or replays the upload.
+    let appendsCleared = 0;
+    try {
+      appendsCleared = await store.clearPendingAppends(entry =>
+        committedFolders.has(entry.folder) &&
+        entry.uidvalidity != null &&
+        Number(entry.uidvalidity) ===
+          Number(snapOut.folders[entry.folder]?.uidvalidity) &&
+        Object.values(snapOut.folders[entry.folder]?.messages ?? {})
+          .some(m => m?.msgid === entry.msgid));
+    }
+    catch (e) {
+      emitLog('sync', `pending-append journal prune FAILED: ${e?.message || e}`, 'warn');
+    }
+    if (appendsCleared) {
+      emitLog('sync', `pending-append journal: ${appendsCleared} committed append(s) cleared`);
     }
     // tombstone prune, ONLY on a committed run: an entry is spent when its
     // message is no longer on the server (pushed as a confirmed server

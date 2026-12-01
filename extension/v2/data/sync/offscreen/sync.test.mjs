@@ -213,7 +213,7 @@ function mockMail(server, {failMove = false, moveError = 'mock-fs: move failed',
   };
 }
 
-function mockStore(snapshot, listings, delimiter = '/', failRenames = false, prefs = {}, pendingPulls = [], tombstones = []) {
+function mockStore(snapshot, listings, delimiter = '/', failRenames = false, prefs = {}, pendingPulls = [], tombstones = [], pendingAppends = []) {
   const saved = [];
   // the pending-pull journal (.pending-pulls.json): in-memory, seeded per
   // scenario; addPendingPulls merges (a re-pull replaces), clearPendingPulls
@@ -261,11 +261,51 @@ function mockStore(snapshot, listings, delimiter = '/', failRenames = false, pre
       journal.push(...kept);
       return removed;
     },
+    // the pending-append journal (.pending-appends.json): seeded per
+    // scenario (see the appendJournal declaration near `tomb` below);
+    // addPendingAppends merges (a re-append replaces), clearPendingAppends
+    // keeps what the engine's predicate rejects — mirroring MaildirStore so
+    // the append-intent scenarios can pin what was journaled when, what
+    // survived a failed commit
+    appendAdds: [],
+    appendClears: [],
+    async loadPendingAppends() {
+      return structuredClone(this.appendJournal);
+    },
+    async addPendingAppends(entries) {
+      for (const raw of entries ?? []) {
+        const folder = typeof raw?.folder === 'string' && raw.folder ? raw.folder : null;
+        const msgid = typeof raw?.msgid === 'string' && raw.msgid ? raw.msgid : null;
+        if (!folder || !msgid) {
+          continue;
+        }
+        this.appendAdds.push({folder, msgid, uidvalidity: raw.uidvalidity ?? null});
+        const entry = {folder, msgid, uidvalidity: raw.uidvalidity ?? null,
+          at: raw.at ?? null};
+        const i = this.appendJournal.findIndex(e => e.folder === folder && e.msgid === msgid);
+        if (i >= 0) {
+          this.appendJournal[i] = entry;
+        }
+        else {
+          this.appendJournal.push(entry);
+        }
+      }
+      return (entries ?? []).length;
+    },
+    async clearPendingAppends(removeFn = null) {
+      const kept = removeFn ? this.appendJournal.filter(e => !removeFn(e)) : [];
+      const removed = this.appendJournal.length - kept.length;
+      this.appendClears.push(removed);
+      this.appendJournal.length = 0;
+      this.appendJournal.push(...kept);
+      return removed;
+    },
     // the tombstone list (.tombstones.json): seeded per scenario, merged
     // by addTombstones (a mid-run purge hook) and pruned by the engine's
     // commit-time clearTombstones — mirroring MaildirStore's semantics so
     // the mid-run deletion scenarios can pin what the engine saw, when
     tomb: structuredClone(tombstones),
+    appendJournal: structuredClone(pendingAppends),
     async loadTombstones() {
       return structuredClone(this.tomb);
     },
@@ -4038,6 +4078,199 @@ const emptyFolders = () => ({
   assert.equal(describeOpGroup([op(0), op(5), {kind: 'purgeLocal', folder: 'INBOX', uid: 'x'}]),
     'drop  local INBOX/5 (3 message(s))',
     'non-positive uids stay out of the span');
+}
+
+// ---- scenario X1: a landed APPEND is deduped on the next run ---------------
+// The cross-run half of the no-replay fix: run 1 APPENDed a local-born file,
+// the upload hit the server (fresh INBOX/10 with Message-ID <m10>), then the
+// run died before its snapshot commit. Run 2's survey DOES carry the fresh
+// row's ENVELOPE msgid, but the old matchers (serverIdsFor,
+// msgidServedElsewhere) read only snapshot + mined ids — and mining is
+// skipped when no server-side move is possible. The local-born classifier
+// re-planned the upload, and apply's op order (append tier 4 < pull tier 8)
+// sent the duplicate BEFORE the canonical pull. Now the survey row's own
+// msgid joins both matchers: the copy is purged, the canonical copy pulled.
+{
+  const m5 = await idOf('m5');
+  const m10 = await idOf('m10');
+  const raw10 = rawOf('m10');
+  // server state with a survey ENVELOPE identity on the fresh uid (the
+  // plain dirState helper leaves messageId unset)
+  const buildServer = () => new Map([
+    ['INBOX', {
+      status: {folder: 'x', exists: 2, uidvalidity: 1000, uidnext: 11, highestModSeq: null},
+      rows: new Map([
+        [5, {flags: [], subject: 'm5', from: null, date: null, size: rawOf('m5').length}],
+        [10, {flags: [], subject: 'm10', from: null, date: null, size: raw10.length, messageId: m10}]
+      ]),
+      raws: new Map([[5, rawOf('m5')], [10, raw10]])
+    }]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      INBOX: {uidvalidity: 1000, uidnext: 6, messages: {5: {msgid: m5, flags: []}}}
+    }
+  };
+  const listings = () => new Map([
+    ['INBOX', listing([
+      fileEntry('f5', 5, md5hex('INBOX'), rawOf('m5')),
+      // the original local file the crashed append never removed
+      fileEntry('dropped.eml', 6, md5hex('INBOX'), raw10)
+    ])]
+  ]);
+
+  // plan phase: no append op, the file is purged, the canonical copy pulled
+  const engine = createSync(mockMail(buildServer()), mockStore(snapshot, listings()), {log: quietLog});
+  const {plan} = await engine.plan();
+  assert.deepEqual([...plan.ops.map(o => o.kind)].sort(), ['pull', 'purgeLocal'],
+    'the landed append is deduped by the survey row identity: ' +
+    JSON.stringify(plan.ops.map(describeOp)));
+
+  // full run: the server never sees a second copy of <m10>, the run commits
+  const server2 = buildServer();
+  const mail2 = mockMail(server2);
+  const store2 = mockStore(snapshot, listings());
+  const engine2 = createSync(mail2, store2, {log: quietLog});
+  const {summary} = await engine2.run({dry: false});
+  assert.equal(summary.failed, 0, 'the run commits: ' + JSON.stringify(summary));
+  assert.deepEqual(mail2.uploads, [],
+    'no duplicate upload reaches the server: ' + JSON.stringify(mail2.uploads));
+  assert.deepEqual([...server2.get('INBOX').rows.keys()], [5, 10],
+    'the server still serves exactly one copy of each message');
+  const savedMsgs = store2.saved?.[0]?.folders?.INBOX?.messages ?? {};
+  assert.equal(savedMsgs[10]?.msgid, m10,
+    'the canonical copy is committed: ' + JSON.stringify(savedMsgs));
+  assert.ok(!Object.prototype.hasOwnProperty.call(savedMsgs, 6),
+    'the purged file leaves no snapshot record');
+}
+
+// ---- scenario X2: a landed HEADERLESS append is deduped via the intent -----
+// Headerless mail has no Message-ID, so the survey ENVELOPE carries nothing:
+// even with the survey-row identities above, the fresh uid is unidentifiable
+// without a raw download. The crashed run journaled an append intent (its
+// content hash, written before dispatch); the plan forces the mining pass on
+// the intent folder, the mined hash matches the intent, and the classifier
+// purges the duplicate instead of re-uploading. The commit spends the intent.
+{
+  const m5 = await idOf('m5');
+  const headerless = enc.encode(
+    'From: a@b.c\r\nSubject: t\r\nDate: Wed, 01 Dec 2026 00:00:00 GMT\r\n\r\nbody\r\n');
+  const shaId = await msgidOf(headerless);
+  const buildServer = () => new Map([
+    ['INBOX', {
+      status: {folder: 'x', exists: 2, uidvalidity: 1000, uidnext: 11, highestModSeq: null},
+      rows: new Map([
+        [5, {flags: [], subject: 'm5', from: null, date: null, size: rawOf('m5').length}],
+        [10, {flags: [], subject: null, from: null, date: null, size: headerless.length, messageId: null}]
+      ]),
+      raws: new Map([[5, rawOf('m5')], [10, headerless]])
+    }]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      INBOX: {uidvalidity: 1000, uidnext: 6, messages: {5: {msgid: m5, flags: []}}}
+    }
+  };
+  const listings = () => new Map([
+    ['INBOX', listing([
+      fileEntry('f5', 5, md5hex('INBOX'), rawOf('m5')),
+      fileEntry('dropped.eml', 6, md5hex('INBOX'), headerless)
+    ])]
+  ]);
+  const intents = () => [{folder: 'INBOX', msgid: shaId, uidvalidity: 1000,
+    at: '2026-12-01T00:00:00.000Z'}];
+
+  // plan phase: the intent forces the mining fetch, the hash matches, and
+  // no append op is planned
+  const mail1 = mockMail(buildServer());
+  const engine = createSync(mail1, mockStore(snapshot, listings(), '/', false, {}, [], [], intents()), {log: quietLog});
+  const {plan} = await engine.plan();
+  assert.deepEqual([...plan.ops.map(o => o.kind)].sort(), ['pull', 'purgeLocal'],
+    'the headerless landed append is deduped via the intent hash: ' +
+    JSON.stringify(plan.ops.map(describeOp)));
+  assert.ok(mail1.fetches > 0,
+    'the intent folder\'s fresh uid was mined (raw download) to verify the hash');
+
+  // full run: no duplicate upload, the canonical copy lands, the intent is
+  // spent by the commit
+  const server2 = buildServer();
+  const mail2 = mockMail(server2);
+  const store2 = mockStore(snapshot, listings(), '/', false, {}, [], [], intents());
+  const engine2 = createSync(mail2, store2, {log: quietLog});
+  const {summary} = await engine2.run({dry: false});
+  assert.equal(summary.failed, 0, 'the run commits: ' + JSON.stringify(summary));
+  assert.deepEqual(mail2.uploads, [],
+    'no duplicate upload reaches the server: ' + JSON.stringify(mail2.uploads));
+  assert.deepEqual([...server2.get('INBOX').rows.keys()], [5, 10],
+    'the server still serves exactly one copy of each message');
+  const savedMsgs = store2.saved?.[0]?.folders?.INBOX?.messages ?? {};
+  assert.equal(savedMsgs[10]?.msgid, shaId,
+    'the canonical copy is committed under its content hash: ' + JSON.stringify(savedMsgs));
+  assert.equal(store2.appendJournal.length, 0,
+    'the committed run spent its append intent: ' + JSON.stringify(store2.appendJournal));
+}
+
+// ---- scenario X3: an intent without a landed copy lets the append replay ---
+// The journal write happens BEFORE dispatch, so a run that died earlier (the
+// upload never left) still carries its intent. The next run mines the
+// folder's fresh uids, finds NO hash match, and correctly re-plans the
+// upload — journaled again before the dispatch, spent by the commit once
+// the landed copy is recorded.
+{
+  const m5 = await idOf('m5');
+  const headerless = enc.encode(
+    'From: a@b.c\r\nSubject: t\r\nDate: Wed, 01 Dec 2026 00:00:00 GMT\r\n\r\nbody\r\n');
+  const shaId = await msgidOf(headerless);
+  const server = new Map([
+    ['INBOX', dirState(1000, 6, [[5, 'm5']])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      INBOX: {uidvalidity: 1000, uidnext: 6, messages: {5: {msgid: m5, flags: []}}}
+    }
+  };
+  const listings = () => new Map([
+    ['INBOX', listing([
+      fileEntry('f5', 5, md5hex('INBOX'), rawOf('m5')),
+      fileEntry('dropped.eml', 4, md5hex('INBOX'), headerless)
+    ])]
+  ]);
+  const intents = () => [{folder: 'INBOX', msgid: shaId, uidvalidity: 1000,
+    at: '2026-12-01T00:00:00.000Z'}];
+
+  const store = mockStore(snapshot, listings(), '/', false, {}, [], [], intents());
+  const mail = mockMail(server);
+  const engine = createSync(mail, store, {log: quietLog});
+  // capture the journal-before-dispatch ordering on the live instances
+  const order = [];
+  const addRaw = store.addPendingAppends.bind(store);
+  store.addPendingAppends = async (...a) => {
+    order.push('journal');
+    return addRaw(...a);
+  };
+  const uploadRaw = mail.uploadMail.bind(mail);
+  mail.uploadMail = async (...a) => {
+    order.push('upload');
+    return uploadRaw(...a);
+  };
+  const {summary} = await engine.run({dry: false});
+  assert.equal(summary.failed, 0, 'the run commits: ' + JSON.stringify(summary));
+  assert.equal(summary.pushed, 1,
+    'no fresh uid matches the intent hash — the append replays: ' +
+    JSON.stringify(summary.ops));
+  assert.deepEqual(order, ['journal', 'upload'],
+    'the append intent is journaled BEFORE the upload is dispatched');
+  assert.equal(mail.uploads.length, 1, 'exactly one upload happened');
+  assert.deepEqual([...server.get('INBOX').rows.keys()], [5, 6],
+    'the upload landed as the fresh uid 6');
+  const savedMsgs = store.saved?.[0]?.folders?.INBOX?.messages ?? {};
+  assert.equal(savedMsgs[6]?.msgid, shaId,
+    'the landed copy is committed under its content hash: ' + JSON.stringify(savedMsgs));
+  assert.equal(store.appendJournal.length, 0,
+    'the committed run spent its (replaced) append intent: ' + JSON.stringify(store.appendJournal));
 }
 
 console.log('sync.test: all scenarios pass');
