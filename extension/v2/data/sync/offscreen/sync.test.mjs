@@ -451,14 +451,35 @@ function mockStore(snapshot, listings, delimiter = '/', failRenames = false, pre
     },
     // the resync op's destructive step: the mock records the call and drops
     // the tracked message files from its OWN listing view — the next store
-    // instance models the post-wipe disk (scenarios build fresh listings)
+    // instance models the post-wipe disk (scenarios build fresh listings).
+    // A scenario can set failWipe to model a wedged FS: the resync op must
+    // fail (no snapshot commit, marker survives) instead of committing over
+    // files it failed to clear.
     wiped: [],
+    failWipe: false,
     async wipe(folder) {
       this.wiped.push(folder);
+      if (this.failWipe) {
+        throw new Error('mock-fs: wipe failed');
+      }
       const l = listings.get(folder);
       if (l) {
         l.entries.clear();
       }
+    },
+    // the engine's dropLocal op: the mock deletes the folder's listing (the
+    // post-drop survey view) and reports removed:true; a scenario can set
+    // dropResult ({removed, files}) to model a dir the fs could not delete
+    removeFolders: [],
+    dropResult: null,
+    async removeFolder(folder) {
+      this.removeFolders.push(folder);
+      if (this.dropResult) {
+        return {...this.dropResult};
+      }
+      const l = listings.get(folder);
+      listings.delete(folder);
+      return {removed: true, files: l?.entries.size ?? 0};
     }
   };
 }
@@ -4271,6 +4292,104 @@ const emptyFolders = () => ({
     'the landed copy is committed under its content hash: ' + JSON.stringify(savedMsgs));
   assert.equal(store.appendJournal.length, 0,
     'the committed run spent its (replaced) append intent: ' + JSON.stringify(store.appendJournal));
+}
+
+// ---- scenario X: a dropLocal op that could not delete the dir fails closed --
+// The op used to succeed regardless of store.removeFolder's {removed} verdict:
+// a dir the fs could not delete still committed a snapshot WITHOUT the
+// folder's entry while the dir lived on — its files re-classified as
+// local-born mail (and re-uploaded) next run. The op now fails, the snapshot
+// is not committed, and the next run re-plans the drop behind the gate.
+{
+  const g1 = await idOf('g1');
+  const server = new Map([
+    ['INBOX', dirState(1000, 1, [])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      INBOX: {uidvalidity: 1000, uidnext: 1, messages: {}},
+      Gone: {uidvalidity: 1000, uidnext: 2, messages: {1: {msgid: g1, flags: []}}}
+    }
+  };
+  const listings = new Map([
+    ['INBOX', listing([])],
+    ['Gone', listing([fileEntry('f1', 1, md5hex('Gone'), rawOf('g1'))])]
+  ]);
+  const store = mockStore(snapshot, listings);
+  const lines = [];
+  const engine = createSync(mockMail(server), store, {log: line => lines.push(line)});
+  const {plan} = await engine.plan();
+  assert.deepEqual(plan.ops.map(o => `${o.kind}:${o.folder}`), ['dropLocal:Gone'],
+    'the gone server folder plans one dropLocal: ' + JSON.stringify(plan.ops.map(describeOp)));
+
+  // the healthy drop: the dir goes away, the op counts, the commit drops
+  // the folder's snapshot entry
+  const summary = (await engine.run({dry: false})).summary;
+  assert.equal(summary.failed, 0, 'the healthy drop succeeds: ' + JSON.stringify(summary));
+  assert.deepEqual(store.removeFolders, ['Gone']);
+  assert.equal(store.saved.length, 1, 'the run commits');
+  assert.ok(!('Gone' in store.saved[0].folders),
+    'the committed snapshot drops the gone folder: ' + JSON.stringify(Object.keys(store.saved[0].folders)));
+
+  // the wedged drop: the dir survives every removal attempt — the op must
+  // fail, the snapshot must NOT commit
+  const wedgedListings = new Map([
+    ['INBOX', listing([])],
+    ['Gone', listing([fileEntry('f1', 1, md5hex('Gone'), rawOf('g1'))])]
+  ]);
+  const wedgedStore = mockStore(snapshot, wedgedListings);
+  wedgedStore.dropResult = {removed: false, files: 1};
+  const wedgedLines = [];
+  const wedgedEngine = createSync(mockMail(server), wedgedStore,
+    {log: line => wedgedLines.push(line)});
+  const wedgedSummary = (await wedgedEngine.run({dry: false})).summary;
+  assert.equal(wedgedSummary.failed, 1, 'the undropped dir failed the op');
+  assert.deepEqual(wedgedStore.removeFolders, ['Gone']);
+  assert.deepEqual(wedgedStore.saved, [],
+    'SNAPSHOT NOT COMMITTED: the surviving dir keeps its snapshot record');
+  assert.ok(wedgedLines.some(l => String(l.content).includes('could not be removed')),
+    'the failure is narrated: ' + JSON.stringify(wedgedLines.map(l => l.content)));
+}
+
+// ---- scenario Y: a failed resync wipe fails the op — no commit over stale files
+// wipeFolder used to swallow every remove failure: the resync op committed a
+// snapshot over the stale files it failed to clear (they re-classify as
+// local-born mail next run) and a surviving .headers.json could serve
+// re-used uids the old headers. The wipe now throws — the op fails, the
+// snapshot is not committed and the resync marker survives: the next run
+// re-resyncs (fail-safe), never reuses the half-wiped mirror.
+{
+  const m5 = await idOf('m5');
+  const server = new Map([
+    ['INBOX', dirState(1000, 6, [[5, 'm5']])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      INBOX: {uidvalidity: 1000, uidnext: 6, messages: {5: {msgid: m5, flags: []}}}
+    }
+  };
+  const listings = new Map([
+    ['INBOX', listing([fileEntry('f5', 5, md5hex('INBOX'), rawOf('m5'))])]
+  ]);
+  const store = mockStore(snapshot, listings);
+  store.resyncMarkers.add('INBOX');   // a previous run died mid-resync
+  store.failWipe = true;
+  const lines = [];
+  const engine = createSync(mockMail(server), store, {log: line => lines.push(line)});
+  const summary = (await engine.run({dry: false})).summary;
+
+  assert.deepEqual(store.wiped, ['INBOX'], 'the resync op attempted the wipe');
+  assert.equal(summary.failed, 1, 'the failed wipe failed the resync op');
+  assert.deepEqual(store.saved, [],
+    'SNAPSHOT NOT COMMITTED: stale files keep their snapshot record');
+  assert.ok(store.resyncMarkers.has('INBOX'),
+    'the marker survives a failed run: the next run re-resyncs');
+  assert.deepEqual(store.resyncClears, [],
+    'the marker is spent only by a committed snapshot');
+  assert.ok(lines.some(l => String(l.content).includes('FAILED resync')),
+    'the failure is narrated: ' + JSON.stringify(lines.map(l => l.content)));
 }
 
 console.log('sync.test: all scenarios pass');

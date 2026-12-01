@@ -704,7 +704,11 @@ msgid-keyed tombstones), and only the resync's own snapshot commit clears
 the marker (a failed clear costs one extra re-resync — fails safe). A
 torn marker write can only mean the wipe never started: the marker write
 completes before any destructive step, and a store that cannot stamp it
-fails the resync op closed — nothing is wiped unmarked. The marker lives in
+fails the resync op closed — nothing is wiped unmarked. The wipe itself
+fails closed too: `wipeFolder` throws on any remove that errors (a `false`
+— "gone already" — is success), so a half-wiped mirror fails the op, the
+snapshot stays uncommitted and the marker carries the resync into the next
+run instead of committing over stale files. The marker lives in
 the Maildir dir itself: `wipeFolder` preserves it, `removeFolder`/`reset`
 remove it with the folder it belongs to.
 
@@ -998,7 +1002,12 @@ re-asks on the next sync. The op removes the whole local dir (files, the
 `.uidvalidity` marker, `tmp/new/cur` — `removeEntry({recursive})` on the
 account dir with a manual-sweep fallback), the snapshot's folder entry
 disappears with the post-apply rebuild, and scoped (`--dir`) runs are
-never affected since local-only dirs are only computed in full runs.
+never affected since local-only dirs are only computed in full runs. The
+drop fails closed: a dir that survives every removal attempt fails the op,
+the snapshot is not committed (the surviving files keep their snapshot
+record instead of re-classifying as local-born mail), and the question
+re-asks next run. A dir that vanished between plan and apply is an
+idempotent success — the drop's goal is already met.
 
 Known v1 limitations: IMAP keywords beyond the five letters give warnings
 (local-born mail is uploaded: the APPEND uplink routes locally inserted

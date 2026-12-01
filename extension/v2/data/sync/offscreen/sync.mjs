@@ -2844,6 +2844,16 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
           }
           case 'dropLocal': {
             const out = await store.removeFolder(op.folder);
+            if (!out.removed) {
+              // FAILS CLOSED: the dir survived every removal attempt. The op
+              // must fail so the run skips its snapshot commit — a committed
+              // snapshot would drop the folder's entry while the dir lives
+              // on, and its files would re-classify as local-born mail (and
+              // re-upload) next run. The next run re-detects the diff and
+              // re-plans the drop behind the dir-drop gate.
+              throw new Error(`${op.folder}: the local dir could not be removed ` +
+                `(${out.files} message file(s) still on disk)`);
+            }
             emitLog('apply', `dropped local dir ${op.folder} (${out.files} message file(s) freed)`);
             break;
           }

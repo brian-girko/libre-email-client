@@ -687,10 +687,17 @@ export async function removeMessage(fs, entry) {
  * a wiped folder is about to be re-pulled under possibly re-used uids, and
  * a surviving cache could serve the new files the old headers while the
  * .uidvalidity marker is momentarily absent (clearUidValidity runs after).
+ * A `false` from the gateway's remove() means "gone already" (NotFoundError)
+ * — success for a wipe; only a THROWN remove is a real failure, and any one
+ * of them fails the whole wipe: the resync op must never commit over files
+ * it failed to clear (they would re-classify as local-born mail next run),
+ * and the header-index sidecar must not outlive its messages.
  * @returns {Promise<number>} files removed
+ * @throws {Error} when any remove failed — the caller's op fails
  */
 export async function wipeFolder(fs, maildir) {
   let n = 0;
+  const failures = [];
   for (const which of ['tmp', 'new', 'cur']) {
     const dirPath = maildir[which];
     let names;
@@ -709,13 +716,20 @@ export async function wipeFolder(fs, maildir) {
           n++;
         }
       }
-      catch {}
+      catch (error) {
+        failures.push(`${dirPath}/${name}: ${error?.message || error}`);
+      }
     }
   }
   try {
     await fs.writer.remove(maildir.dir + '/.headers.json', {quiet: true});
   }
-  catch {}
+  catch (error) {
+    failures.push(`${maildir.dir}/.headers.json: ${error?.message || error}`);
+  }
+  if (failures.length) {
+    throw new Error(`wipe ${maildir.dir}: ${failures.length} file(s) could not be removed — ${failures[0]}`);
+  }
   return n;
 }
 
@@ -1074,7 +1088,9 @@ export class MaildirStore {
    * `removeEntry(name, {recursive: true})` on the PARENT (the spec-backed
    * path) rides the gateway's remove(); a manual bottom-up sweep is the
    * fallback for builds lacking the recursive flag. A dir that is not
-   * there is a successful no-op.
+   * there is a successful no-op: `removed` means "the dir exists no longer",
+   * so a dir that vanished between the plan and this call still succeeds —
+   * only a dir that survived every removal attempt reports `removed: false`.
    * @param {string} folder server folder name
    * @returns {Promise<{removed: boolean, files: number}>} files = mail files
    *   the sweep actually deleted (informational, best effort)
@@ -1082,12 +1098,18 @@ export class MaildirStore {
   async removeFolder(folder) {
     const dirPath = this.account + '/' + dirNameFor(folder, this.delimiter);
     if (!await this.fs.reader.exists(dirPath)) {
-      return {removed: false, files: 0};
+      return {removed: true, files: 0};   // already gone — the drop's goal is met
     }
     const maildir = await maildirOf(this.fs, dirPath);
     let files = 0;
     if (maildir) {
-      files += await wipeFolder(this.fs, maildir);
+      // best-effort cleanup: the dir removal below is the arbiter, and the
+      // whole-tree remove takes files the sweep could not delete — a throwing
+      // wipe must not preempt it (the wipe's own op fails on `removed` instead)
+      try {
+        files += await wipeFolder(this.fs, maildir);
+      }
+      catch {}
     }
     try {
       if (await this.fs.writer.remove(dirPath, {recursive: true})) {
@@ -1098,7 +1120,10 @@ export class MaildirStore {
     // fallback for builds without the recursive flag: strip the children
     // bottom-up, then try again — plain first, recursive as a last resort
     if (maildir) {
-      files += await wipeFolder(this.fs, maildir); // second pass catches stragglers
+      try {
+        files += await wipeFolder(this.fs, maildir); // second pass catches stragglers
+      }
+      catch {}
     }
     const killTree = async path => {
       let names = [];
@@ -1140,10 +1165,12 @@ export class MaildirStore {
       }
     }
     catch {}
+    // the dir exists and survived every attempt: the caller (the engine's
+    // dropLocal op) must fail on this, never commit over the surviving dir
     return {removed: false, files};
   }
 
-  /** removes all message files of one folder (resync) */
+  /** removes all message files of one folder (resync); throws on a failed remove */
   async wipe(folder) {
     const maildir = await this.folder(folder, {create: true});
     return wipeFolder(this.fs, maildir);

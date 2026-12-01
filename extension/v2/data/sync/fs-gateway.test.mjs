@@ -715,4 +715,110 @@ assert.equal(await deltaStore.readResyncMarker('INBOX'), null,
 // path does; the wipe leaves it alone either way, maildir.wipeFolder only
 // sweeps tmp/new/cur plus the sidecar)
 
+// ---- 10. the resync wipe fails closed on a failed remove --------------------
+//
+// wipeFolder() used to catch every remove failure and return as if the
+// folder were clean: the engine's resync op then committed a snapshot over
+// the stale files (they re-classify as local-born mail next run) and a
+// surviving .headers.json could serve re-used uids the old headers. A
+// remove() that THROWS must fail the wipe; a `false` (gone already — the
+// gateway's NotFound no-op) and a missing tmp/new/cur stay successes.
+
+{
+  const {wipeFolder} = await import('/data/sync/maildir.mjs');
+  const dir = {dir: 'acc/X', tmp: 'acc/X/tmp', new: 'acc/X/new', cur: 'acc/X/cur'};
+
+  // 10a. a throwing message-file remove fails the whole wipe
+  const stuckFs = {
+    reader: {list: async p => p === 'acc/X/new'
+      ? [{name: 'gone.eml', kind: 'file'}, {name: 'stuck.eml', kind: 'file'}]
+      : []},
+    writer: {remove: async p => {
+      if (String(p).includes('stuck')) {
+        throw new Error('mock-fs: wedged');
+      }
+      return true;
+    }}
+  };
+  let wipeErr = null;
+  try {
+    await wipeFolder(stuckFs, dir);
+  }
+  catch (e) {
+    wipeErr = e;
+  }
+  assert.match(wipeErr?.message ?? '', /wipe acc\/X/,
+    'the error names the wiped dir');
+  assert.match(wipeErr?.message ?? '', /stuck\.eml/,
+    'the error names the file that could not be removed');
+  ok('wipeFolder fails on a throwing message-file remove');
+
+  // 10b. a throwing sidecar remove fails the wipe too (it must go with the mail)
+  const sidecarFs = {
+    reader: {list: async () => []},
+    writer: {remove: async p => {
+      if (String(p).endsWith('.headers.json')) {
+        throw new Error('mock-fs: wedged sidecar');
+      }
+      return true;
+    }}
+  };
+  wipeErr = null;
+  try {
+    await wipeFolder(sidecarFs, dir);
+  }
+  catch (e) {
+    wipeErr = e;
+  }
+  assert.match(wipeErr?.message ?? '', /\.headers\.json/,
+    'the error names the stuck sidecar');
+  ok('wipeFolder fails on a throwing .headers.json remove');
+
+  // 10c. "gone already" (false) and missing subdirs are successes, not failures
+  const partialFs = {
+    reader: {list: async p => {
+      if (p === 'acc/X/cur') {
+        throw Object.assign(new Error('no such dir'), {name: 'NotFoundError'});
+      }
+      return p === 'acc/X/new' ? [{name: 'stale.eml', kind: 'file'}] : [];
+    }},
+    writer: {remove: async p => String(p).includes('stale')   // the race winner
+      ? false
+      : true}
+  };
+  assert.equal(await wipeFolder(partialFs, dir), 0,
+    'a false remove (gone already) wipes clean without failing');
+  ok('wipeFolder treats "gone already" removes and missing subdirs as success');
+
+  // 10d. removeFolder on the real gateway: the wipe failure stays contained —
+  // the dir removal is the arbiter, and `removed:false` is only reported when
+  // the DIR itself survived every attempt
+  const realRemove = deltaFs.writer.remove.bind(deltaFs.writer);
+  let wedged = false;
+  deltaFs.writer.remove = (path, opts) => {
+    if (wedged && String(path).startsWith('acc/INBOX')) {
+      return Promise.reject(new Error('mock-fs: wedged FS'));
+    }
+    return realRemove(path, opts);
+  };
+  await deltaStore.writeMessage('INBOX', 21, [], mail);
+  drain();
+  wedged = true;
+  const wedgedDrop = await deltaStore.removeFolder('INBOX');
+  assert.equal(wedgedDrop.removed, false,
+    'the dir survived: removeFolder reports removed:false');
+  wedged = false;
+  const retryDrop = await deltaStore.removeFolder('INBOX');
+  assert.equal(retryDrop.removed, true, 'the retry takes the dir');
+  assert.ok(retryDrop.files >= 1, 'the retry wiped its message file(s)');
+  // 10e. a dir that is not there is a SUCCESSFUL no-op (removed:true — the
+  // drop's goal is met; the engine must not fail a vanished dir)
+  const ghostDrop = await deltaStore.removeFolder('Never.Existed');
+  assert.deepEqual(ghostDrop, {removed: true, files: 0},
+    'the missing-dir no-op reads as an idempotent success');
+  drain();
+  deltaFs.writer.remove = realRemove;
+  ok('removeFolder: wipe failures stay contained; missing dirs succeed');
+}
+
 console.log(`fs-gateway.test: all ${n} checks pass`);
