@@ -818,7 +818,14 @@ END the job, not hang it. Three ceilings guarantee that:
   wedged stream a FETCH can;
 - the teardown close is capped at 10 s — after a wedge the wasm FIFO is
   jammed for good and `api.close()` would never resolve, so the run's
-  `finally` must not wait on it.
+  `finally` must not wait on it; when that cap fires, `discard()` in
+  offscreen/client.mjs escalates to the api's `forceClose()`, which
+  closes the WebSocket WITHOUT the FIFO (rejecting the queued commands),
+  so the wedged stack's socket and logged-in session die with the run
+  instead of leaking until an external reaper acts — in native mode the
+  worker's bridge refcount (30 s grace after the last release) would
+  eventually drop the sandbox, and in external `ws.mode` there is no
+  reaper at all, so the socket close has to happen here.
 
 The engine aborts on any ceiling hit (the `timed out after …` message
 text is the shared signature, `fetchTimedOut`): one abort tears the

@@ -501,10 +501,18 @@ export async function startImapTestServer(options = {}) {
     credentials = ensureCerts(cfg, log);
   }
 
-  const state = { boxes, persist, modseqs: new Map() };
+  const state = { boxes, persist, modseqs: new Map(), wedged: false };
+  // live client sockets, one per bridge-dialed IMAP connection — the
+  // forceClose wedge test counts them to prove the transport really died
+  const openSockets = new Set();
+  const trackSockets = (sock) => {
+    openSockets.add(sock);
+    sock.on("close", () => openSockets.delete(sock));
+    handleConnection(sock, cfg, log, state);
+  };
   const server = cfg.tls
-    ? tls.createServer(credentials, (sock) => handleConnection(sock, cfg, log, state))
-    : net.createServer((sock) => handleConnection(sock, cfg, log, state));
+    ? tls.createServer(credentials, trackSockets)
+    : net.createServer(trackSockets);
 
   await new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -521,6 +529,17 @@ export async function startImapTestServer(options = {}) {
         server.close(() => resolve());
         server.closeAllConnections?.();
       }),
+    // Test-only wedge switch: when on, every client line is swallowed — no
+    // tagged response is ever written, so in-flight commands hang exactly
+    // like a wedged bridge stream. The greeting is unaffected (it is
+    // written at connect time, before any wedge).
+    wedgeConnections: (on = true) => {
+      state.wedged = !!on;
+      log(`wedge ${state.wedged ? "ON" : "OFF"}: incoming lines ${state.wedged ? "swallowed" : "answered"}`);
+    },
+    // number of currently open client sockets (0 once every connection is
+    // actually closed — the forceClose assertion depends on this)
+    openSockets: () => openSockets.size,
   };
 }
 
@@ -528,7 +547,8 @@ export async function startImapTestServer(options = {}) {
 // per-connection IMAP state machine
 // ---------------------------------------------------------------------------
 
-function handleConnection(sock, cfg, log, { boxes, persist, modseqs }) {
+function handleConnection(sock, cfg, log, state) {
+  const { boxes, persist, modseqs } = state;
   log("client connected");
   sock.setEncoding("latin1");
 
@@ -595,6 +615,12 @@ function handleConnection(sock, cfg, log, { boxes, persist, modseqs }) {
   function handleLine(line) {
     log(`>> ${JSON.stringify(line)}`);
     if (!line.trim()) return;
+    if (state.wedged) {
+      // the wedge is on: the server never answers again (the test
+      // exercises the facade's ceilings + the api's forceClose)
+      log("   wedge: swallowed");
+      return;
+    }
     if (line.trim() === "DONE") {
       // bare DONE: respond with the IDLE command's tag
       write(`${idleTag} OK IDLE terminated\r\n`);

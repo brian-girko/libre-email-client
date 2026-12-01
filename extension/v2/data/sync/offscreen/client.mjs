@@ -16,7 +16,10 @@
 // hang the caller's session — and the sync queue with it — forever. The
 // ceiling turns the hang into error text the sync engine recognizes
 // ("timed out after …") and aborts on; the teardown close is capped at
-// 10 s so a jammed stack can never hold the session's finally.
+// 10 s so a jammed stack can never hold the session's finally — and when
+// that cap fires, the api's forceClose() (socket-first, FIFO-bypassing)
+// drops the WebSocket, so the wedged stack's socket and logged-in session
+// cannot leak until an external reaper acts.
 //
 // Retry contract: reads rebuild-and-retry once on any failure. Mutations
 // (upload/move/delete/flags/create/deleteDir — run.mutation) are NEVER
@@ -87,8 +90,10 @@ export function createClient(settings, deps = {}) {
   // Injectable for tests — the production wiring always uses the core api.
   const mailApiFactory = deps.createMailApi ?? createMailApi;
 
-  // The live stack {bridge, api} — or null. Any command on a null pipe
+  // The live stack {api} — or null. Any command on a null pipe
   // rebuilds it; any failure tears it down so the next command starts clean.
+  // (The ws->tls bridge itself is never owned here: the worker hosts and
+  // refcounts it, the facade only holds the ready url.)
   let pipe = null;
   let selected = null;
   let status = null;
@@ -132,7 +137,7 @@ export function createClient(settings, deps = {}) {
    * Boot sequence for one stack: wasm, MailApi, login — over the bridge
    * endpoint given in settings (there is no connectNative here; the
    * service worker boots and keeps the bridge alive for the run).
-   * @param {{bridge: null, api: null}} ts stack under construction
+   * @param {{api: null}} ts stack under construction
    */
   async function buildStack(ts) {
     if (!cfg.bridgeUrl) {
@@ -168,8 +173,16 @@ export function createClient(settings, deps = {}) {
   // Closes one stack's members unconditionally — no pipe-identity gating.
   // Used by the boot-failure path (where the failed stack is never the
   // live pipe by the time teardown runs) and by the late-abandoned boot.
+  // The graceful close rides the close cap; when the cap fires (jammed
+  // wasm FIFO — api.close()'s LOGOUT can never dispatch and its
+  // ws.close() is never reached) the api's forceClose() drops the
+  // WebSocket on the spot, FIFO-bypassing, so the socket and the
+  // logged-in session cannot leak behind the wedge. There is no
+  // bridge-side reaper to fall back on: the ws->tls endpoint is hosted
+  // and refcounted by the service worker (core/bridge.mjs, released in
+  // the run's finally), and in external ws.mode no bridge exists at all.
   async function discard(ts) {
-    const {api, bridge} = ts;
+    const {api} = ts;
     ts.abandoned = true;
     if (api) {
       try {
@@ -177,25 +190,23 @@ export function createClient(settings, deps = {}) {
       }
       catch (e) {
         // the close cap elapsed (jammed FIFO) or the server was already
-        // gone — teardown carries on either way
+        // gone — forceClose() makes sure the transport dies either way
         say(`close: ${e?.message || e}`);
+        try {
+          await api.forceClose?.();
+        }
+        catch {}
       }
-    }
-    if (bridge) {
-      try {
-        bridge.detach();
-      }
-      catch {}
     }
     ts.api = null;
-    ts.bridge = null;
   }
 
-  // Tears the whole stack down (MailApi first, then the sandbox bridge);
-  // only acts when ts is still the live stack. api.close() rides the close
-  // cap: after a wedge the wasm FIFO is jammed for good (a hung close
-  // would hold the session's finally forever), so the close is abandoned
-  // after 10 s — the bridge is ALWAYS detached either way.
+  // Tears the stack down; only acts when ts is still the live stack.
+  // api.close() rides the close cap: after a wedge the wasm FIFO is jammed
+  // for good (a hung close would hold the session's finally forever), so
+  // the graceful close is abandoned after 10 s — and discard() then calls
+  // the api's forceClose(), which drops the WebSocket without the FIFO, so
+  // the socket and the logged-in session never outlive the teardown.
   async function bringDown(ts) {
     if (pipe !== ts) {
       return;
@@ -233,7 +244,7 @@ export function createClient(settings, deps = {}) {
         if (shuttingDown) {
           throw new Error('client is shutting down');
         }
-        const ts = {bridge: null, api: null, ready: null};
+        const ts = {api: null, ready: null};
         ts.ready = withCeiling('connect', buildStack(ts));
         ts.ready.catch(() => {});   // rejection is handled by every joiner below
         pipe = ts;
@@ -568,9 +579,10 @@ export function createClient(settings, deps = {}) {
       return out;
     },
 
-    /** LOGOUT on the server, then tears the bridge down. This client is spent. */
+    /** LOGOUT on the server, then drops the stack (the ws->tls endpoint is
+     *  refcounted by the worker, not owned here). This client is spent. */
     async close() {
-      say('close: logging out and dropping the bridge');
+      say('close: logging out and dropping the stack');
       shuttingDown = true;
       try {
         if (pipe) {

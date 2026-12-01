@@ -26,6 +26,14 @@ const raw = await api.readFile(files[0].uid);                 // one FETCH per c
 await api.idle({ timeoutMs: 20000 });                         // IDLE or NOOP-poll fallback
 await api.close();
 
+// Ungraceful teardown for a wedged stack: close() is wasm-FIFO-routed, so
+// when a command hangs on a dead transport its LOGOUT queues behind the
+// jam forever and the WebSocket would leak. forceClose() bypasses the
+// FIFO — closes the WebSocket on the spot, rejects the queued commands
+// ('io: transport closed'), no LOGOUT (the socket close ends the IMAP
+// session server-side). Terminal: the api is spent afterwards.
+await api.forceClose();
+
 // Gmail-style conversations: the whole folder is grouped inside the wasm
 // core (JWZ over Message-ID/References/In-Reply-To), newest thread first.
 // Cached per dir until openDir/setFlags/moveTo runs again.

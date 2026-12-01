@@ -22,7 +22,8 @@
 //   await api.setFlags([files[0].uid], ['\\Seen'], []);   // mark as read
 //   await api.moveTo([files[0].uid], 'Trash');            // bulk trash/archive
 //   const res = await api.idle({ timeoutMs: 20000 });
-//   await api.close();
+//   await api.close();     // graceful (FIFO-routed LOGOUT)
+//   await api.forceClose(); // ungraceful: socket-first, for a wedged FIFO
 
 import { initSync, MailClient, TransportRx } from './mail_core.mjs';
 import { decodeMimeWords } from '../mime.mjs';
@@ -252,6 +253,11 @@ export function buildCriteria(query) {
  *   server updates on the selected dir; falls back to NOOP polling when the
  *   server has no IDLE support.
  * @property {() => Promise<void>} close
+ * @property {() => Promise<void>} forceClose ungraceful teardown for a
+ *   wedged stack: closes the WebSocket on the spot, bypassing the wasm
+ *   FIFO (close() is FIFO-routed and hangs behind a jammed command);
+ *   queued commands reject as they reach the FIFO head. Terminal — no
+ *   LOGOUT, the socket close ends the session; the api is spent.
  * @property {() => string|null} selectedDir currently open dir or null.
  * @property {(opts: {dir?: string, query: string, allFolders?: boolean}) => Promise<ThreadSummary[]>} search
  *   server-side IMAP search rendered as conversations (same shape as
@@ -871,6 +877,46 @@ export async function createMailApi(cfg) {
                 ws = null;
             }
             log('close: done');
+        },
+
+        /**
+         * Ungraceful teardown for a wedged stack. close() is FIFO-routed:
+         * when a wasm command hangs on a transport that delivers nothing,
+         * its future never settles, the FIFO is jammed for good, and
+         * close()'s own LOGOUT queues behind it — the WebSocket and the
+         * logged-in session would leak until some external reaper acts.
+         * forceClose() deliberately bypasses the FIFO:
+         *   1. transportDown flips and the client drops, so every queued
+         *      clientCall rejects as soon as it reaches the FIFO head
+         *      ('not connected' / 'io: transport closed'; the rejections
+         *      stay handled — tail always consumes them),
+         *   2. the WebSocket closes on the spot; the socket's 'close'
+         *      event feeds rx.transport_closed(), whose EOF is what lets
+         *      the suspended wasm command settle,
+         *   3. no LOGOUT is attempted — it could neither ride the jammed
+         *      FIFO nor a closed socket, and the socket close is what
+         *      ends the IMAP session server-side anyway.
+         * Terminal and idempotent: transportDown never resets, so a
+         * graceful close() afterwards is a no-op and no call can revive
+         * this api — the caller is expected to discard it.
+         * @returns {Promise<void>} resolves immediately; nothing here
+         *   rides the wasm FIFO or the transport
+         */
+        async forceClose() {
+            log('forceClose: dropping the transport (ungraceful)');
+            transportDown = true;
+            client = null;
+            selected = null;
+            status = null;
+            if (ws) {
+                try {
+                    ws.close();
+                } catch {
+                    /* ignore */
+                }
+                ws = null;
+            }
+            log('forceClose: done');
         },
 
         selectedDir() {
