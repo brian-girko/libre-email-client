@@ -188,8 +188,13 @@ async function openCompose() {
     return;
   }
   const {from, fromName} = await composeIdentity(id);
-  composeTarget = {id, dir};
-  composeView.open({from, fromName, folder: dir});
+  // only a FRESH open re-targets: an already-open pane was merely focused
+  // (typed work kept, header unchanged), so its save destination stays
+  // exactly what its header still promises — re-capturing the current
+  // id/dir here would silently move the destination under the open pane
+  if (composeView.open({from, fromName, folder: dir})) {
+    composeTarget = {id, dir};
+  }
 }
 
 composeOpenBtn.addEventListener('click', () => {

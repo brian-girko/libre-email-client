@@ -95,6 +95,11 @@ export function initSyncPanel(syncView, promptEl, opts = {}) {
   let gatePort = null;
   let deadPort = false;
   let lastGen = null;                 // log generation stamp (engine restarts)
+  // selector generation: bumped on every open and every account change —
+  // the async refreshes capture it at entry and drop their results when a
+  // newer pick superseded them (a slow account-A enumeration must never
+  // repaint the view of a later account-B pick)
+  let selGen = 0;
 
   /** drops the old gate port and connects a fresh one (idempotent) */
   function ensureGatePort() {
@@ -350,6 +355,9 @@ export function initSyncPanel(syncView, promptEl, opts = {}) {
 
   /** account/dir dropdowns: accounts from storage, dirs from the Maildir tree */
   async function populateSelects() {
+    // this open owns the selectors from here on: a later account change
+    // bumps the generation and drops whatever this round still returns
+    const gen = ++selGen;
     // metadata only: no passwords decrypted here, no master-password prompt —
     // decryption happens just-in-time when a run is dispatched
     accounts = await loadAccounts(promptEl, {decrypt: false}).catch(() => []);
@@ -368,8 +376,9 @@ export function initSyncPanel(syncView, promptEl, opts = {}) {
         syncView.pickAccount(last);
       }
     }
-    await refreshDirs();
-    return Promise.all([refreshFilters(), refreshDirty(), refreshIgnores()]);
+    await refreshDirs(gen);
+    return Promise.all([refreshFilters(gen), refreshDirty(gen),
+      refreshIgnores(gen)]);
   }
 
   /**
@@ -378,9 +387,12 @@ export function initSyncPanel(syncView, promptEl, opts = {}) {
    * pane checkbox mode created. Re-queried on open, on account changes
    * and after every restore.
    */
-  async function refreshIgnores() {
+  async function refreshIgnores(gen = selGen) {
     const acc = findAccount(syncView.pickedAccount());
     const names = acc ? await loadIgnoresById(acc.id).catch(() => []) : [];
+    if (gen !== selGen) {
+      return;   // superseded mid-flight: a newer pick owns the Restore row
+    }
     syncView.setIgnored(names);
   }
 
@@ -405,7 +417,7 @@ export function initSyncPanel(syncView, promptEl, opts = {}) {
     return store;
   }
 
-  async function refreshDirs() {
+  async function refreshDirs(gen = selGen) {
     const acc = findAccount(syncView.pickedAccount());
     const fs = await getRootHandle().catch(() => null);
     let names = [];
@@ -424,12 +436,18 @@ export function initSyncPanel(syncView, promptEl, opts = {}) {
         names = [];
       }
     }
+    if (gen !== selGen) {
+      return;   // superseded mid-flight: a newer account pick owns the row
+    }
     // the dir list is ready: re-select the account's remembered pick
     // (sync-ui.lastDir.<id>) when it still exists in the fresh list —
     // the forced-account mode dictates its own target, no recall there
     const preferred = acc && !forcedAccount
       ? await getLastPref('lastDir.' + acc.id)
       : '';
+    if (gen !== selGen) {
+      return;   // re-checked after the pref read too
+    }
     syncView.setDirs(names, preferred || null);
   }
 
@@ -441,7 +459,7 @@ export function initSyncPanel(syncView, promptEl, opts = {}) {
    * The last pick (sync-ui.lastFilter.<id>) is re-selected when still
    * offered; the scope choice is global.
    */
-  async function refreshFilters() {
+  async function refreshFilters(gen = selGen) {
     const acc = findAccount(syncView.pickedAccount());
     let stored = [];
     try {
@@ -449,6 +467,9 @@ export function initSyncPanel(syncView, promptEl, opts = {}) {
     }
     catch {
       stored = [];
+    }
+    if (gen !== selGen) {
+      return;   // superseded mid-flight: a newer account pick owns the row
     }
     const list = stored
       .filter(f => f && f.enabled !== false &&
@@ -462,8 +483,15 @@ export function initSyncPanel(syncView, promptEl, opts = {}) {
           : `Your query moves to '${f.folder}' (remote folder)`
       }));
     const preferred = acc ? await getLastPref('lastFilter.' + acc.id) : '';
+    if (gen !== selGen) {
+      return;   // re-checked after the pref read too
+    }
     syncView.setFilters(list, preferred || null);
-    syncView.setScope(await getLastPref('lastFilterScope'));
+    const scope = await getLastPref('lastFilterScope');
+    if (gen !== selGen) {
+      return;   // the scope read raced a pick change: drop both halves
+    }
+    syncView.setScope(scope);
   }
 
   /**
@@ -476,7 +504,7 @@ export function initSyncPanel(syncView, promptEl, opts = {}) {
    * whenever our submitted jobs settle: the store self-clears at enqueue,
    * so the suggested list empties the moment a sync picks its dirs up.
    */
-  async function refreshDirty() {
+  async function refreshDirty(gen = selGen) {
     const acc = findAccount(syncView.pickedAccount());
     let dirs = [];
     if (acc) {
@@ -486,6 +514,9 @@ export function initSyncPanel(syncView, promptEl, opts = {}) {
         const marks = res.dirs?.[acc.slug] ?? res.dirs?.[acc.id] ?? {};
         dirs = Object.keys(marks).filter(d => typeof d === 'string' && d);
       }
+    }
+    if (gen !== selGen) {
+      return;   // superseded mid-flight: a newer pick owns the suggested row
     }
     syncView.setSuggested(dirs);
   }
@@ -575,10 +606,13 @@ export function initSyncPanel(syncView, promptEl, opts = {}) {
 
   /**
    * Dictates the panel's account (the client selection) — an empty id
-   * re-shows the selectors.
+   * re-shows the selectors. The generation bumps so any refresh still in
+   * flight for the previous account drops its results instead of painting
+   * them under the newly locked pick (the caller triggers fresh refreshes).
    */
   function setAccount(id) {
     forcedAccount = id || '';
+    selGen++;
     syncView.setLockedAccount(forcedAccount);
     announceAccount();
   }
@@ -670,8 +704,19 @@ export function initSyncPanel(syncView, promptEl, opts = {}) {
     if (!forcedAccount && id) {
       setLastPref('lastAccount', id);
     }
-    return Promise.all([refreshDirs(), refreshFilters(), refreshDirty(),
-      refreshIgnores()]);
+    // a new pick invalidates the old account's data at once: the dir
+    // select and the suggested-dirs line drop to their empty states so no
+    // stale list of the previous account stays actionable while the fresh
+    // refreshes run (a sync submitted in that window cannot carry the old
+    // account's folders). Filters keep their list meanwhile — a stale
+    // filter pick is rejected by the run's own account check.
+    syncView.setDirs([], null);
+    syncView.setSuggested([]);
+    // generation bump: whatever the previous pick's refreshes return is
+    // now stale — each one drops its results against this gen
+    const gen = ++selGen;
+    return Promise.all([refreshDirs(gen), refreshFilters(gen),
+      refreshDirty(gen), refreshIgnores(gen)]);
   });
   syncView.addEventListener('sync-dir-changed', e => {
     const acc = findAccount(syncView.pickedAccount());

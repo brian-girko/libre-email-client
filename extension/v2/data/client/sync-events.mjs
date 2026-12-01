@@ -94,8 +94,13 @@ function maybeShow() {
 async function loadAccounts() {
   try {
     const list = await listAccounts();
+    if (list === null) {
+      // the enumeration failed, not the accounts: keep the labels the
+      // status line already knows instead of wiping them on a bad read
+      return;
+    }
     const next = new Map();
-    for (const a of Array.isArray(list) ? list : []) {
+    for (const a of list) {
       if (a?.id) {
         next.set(a.id, a.label || a.id);
       }

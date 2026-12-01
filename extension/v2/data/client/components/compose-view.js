@@ -586,13 +586,17 @@ class ComposeView extends HTMLElement {
    * @param {string} [opts.fromName] sender display name, echoed on save
    * @param {string} [opts.folder] the destination folder, shown in the
    *   heading so the user sees where the message lands
+   * @returns {boolean} true when a fresh pane opened (fields reset, the
+   *   caller may capture its save target), false when an already-open
+   *   pane was merely focused — its fields and header are untouched, so
+   *   the caller must not re-target it either
    */
   open({from, fromName = '', folder = ''} = {}) {
     // a pane already up never resets: typed work stays, focus comes back
     // (Gmail opens a fresh window here, which would silently discard it)
     if (this.#dialog.matches(':popover-open')) {
       this.#to.focus();
-      return;
+      return false;
     }
     this.#from = String(from ?? '');
     this.#fromName = String(fromName ?? '');
@@ -616,6 +620,7 @@ class ComposeView extends HTMLElement {
     this.#syncTools();
     this.#dialog.showPopover();
     this.#to.focus();
+    return true;
   }
 
   #cancel() {

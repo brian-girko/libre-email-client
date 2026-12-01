@@ -27,8 +27,10 @@ function openPage(url) {
 }
 
 // The account dirs of the granted root, in memory on the tree view.
+// A failed enumeration reads as none (the pane's setup-needed offers are
+// the right fallback either way) — listAccounts returns null for it.
 async function hasAccounts() {
-  return (await listAccounts()).length > 0;
+  return ((await listAccounts())?.length ?? 0) > 0;
 }
 
 // The last folder list for the current account, in memory on the tree
