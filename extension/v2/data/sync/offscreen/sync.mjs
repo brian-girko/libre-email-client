@@ -728,7 +728,9 @@ function rowsFromSnapshot(last) {
  *     known uids, and one envelope fetch covers just the fresh uid region
  *     the snapshot does not know yet. Uids the snapshot lost inside the
  *     known region surface without a msgid and are classified through the
- *     normal mining/pull paths.
+ *     normal mining/pull paths. The sweep's row count must equal SELECT's
+ *     EXISTS — a short or garbled response falls back to tier 3 before any
+ *     classification happens (a silent gap would read as expunged mail).
  *  3. Full envelope sweep (rowsFor) — the pre-incremental behavior: first
  *     survey of a folder, a resync (uidvalidity changed or the local dir
  *     missing), an old wasm core without fetch_flags, or a server whose
@@ -754,6 +756,16 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       typeof mail.listFlags === 'function') {
     const flags = await flagsFor(f.name, uidnext);
     if (flags) {
+      // integrity: the sweep tiled [1, uidnext) and a truthful server
+      // answers exactly SELECT's EXISTS rows there — a short response (a
+      // truncated window, a garbled reply, a lagging counter) would make
+      // live snapshot uids look expunged and plan purges/deletes from the
+      // gap before the post-apply invariant ever runs. Distrust the
+      // sweep and pay the honest full envelope sweep instead.
+      if (flags.size !== exists) {
+        emitLog('survey', `${f.name}: flag sweep saw ${flags.size} row(s), SELECT says EXISTS ${exists} — full sweep instead`);
+        return {rows: await rowsFor(f.name, uidnext), unchanged: false};
+      }
       const rows = new Map();
       for (const [uid, fl] of flags) {
         const rec = last[uid] ?? null;

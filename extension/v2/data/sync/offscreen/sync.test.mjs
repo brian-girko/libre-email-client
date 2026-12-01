@@ -2639,6 +2639,63 @@ const emptyFolders = () => ({
     'the snapshot dropped the uid the server no longer serves');
 }
 
+// ---- scenario P2: a truncated flag-only response → the full sweep ---------
+// A malformed/partial server response (the first flag window is short one
+// row) must never reach the classifier: a uid missing from the sweep reads
+// as expunged and plans purges/deletes from the gap before the post-apply
+// invariant ever runs. The sweep's row count must equal SELECT's EXISTS —
+// the mismatch falls back to the honest full envelope sweep instead, and
+// the run stays non-destructive (no purgeLocal, no deleteServer).
+{
+  const m5 = await idOf('m5');
+  const m7 = await idOf('m7');
+  const server = new Map([
+    ['INBOX', dirState(1000, 9, [[5, 'm5'], [7, 'm7']])]
+  ]);
+  const snapshot = {
+    version: 2, lastSyncAt: null,
+    folders: {
+      'INBOX': {uidvalidity: 1000, uidnext: 9, messages: {
+        5: {msgid: m5, flags: []}, 7: {msgid: m7, flags: []}
+      }}
+    }
+  };
+  const listings = new Map([
+    ['INBOX', listing([
+      fileEntry('f5', 5, md5hex('INBOX'), rawOf('m5')),
+      fileEntry('f7', 7, md5hex('INBOX'), rawOf('m7'))
+    ])]
+  ]);
+
+  const mail = mockMail(server);
+  const baseListFlags = mail.listFlags.bind(mail);
+  let sweeps = 0;
+  mail.listFlags = async opts => {
+    const rows = await baseListFlags(opts);
+    if (++sweeps === 1) {
+      // a truncated/garbled response: uid 7 missing from the window the
+      // sweep believes fully covers [1, uidnext)
+      return rows.filter(r => r.uid !== 7);
+    }
+    return rows;
+  };
+  const store = mockStore(snapshot, listings);
+  const engine = createSync(mail, store, {log: quietLog});
+  const {summary} = await engine.run({dry: false});
+
+  assert.equal(summary.failed, 0, 'the run is clean');
+  assert.equal(mail.flagsCalls, 1, 'the survey ran flag-only exactly once');
+  assert.equal(mail.windows, 1,
+    'the count mismatch fell back to the full envelope sweep: ' + mail.windows);
+  assert.deepEqual(mail.deletes, [],
+    'no deleteServer planned from the truncated sweep');
+  assert.deepEqual(store.removed, [],
+    'no purgeLocal planned from the truncated sweep');
+  assert.deepEqual(
+    Object.keys(store.saved[0].folders.INBOX.messages).sort(), ['5', '7'],
+    'the snapshot keeps both live uids');
+}
+
 // ---- scenario C1: CONDSTORE skip — an unchanged folder costs NO calls ------
 // The snapshot carries the folder's PRE-survey HIGHESTMODSEQ (RFC 7162) and
 // the server still reports the same value, uidnext and EXISTS: the folder is

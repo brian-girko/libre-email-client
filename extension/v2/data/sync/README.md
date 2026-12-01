@@ -493,7 +493,10 @@ the parameter) — `HIGHESTMODSEQ` as a decimal string.
    Uids the snapshot lost inside the known region (an interrupted or garbled
    earlier run) get one disjoint-set envelope fetch (`listMails {uids}`) so
    the size-adoption path keeps recognizing their local copies; more than
-   1000 of them falls back to the honest full sweep.
+   1000 of them falls back to the honest full sweep. The sweep must also
+   account for exactly SELECT's `EXISTS` rows: a short or garbled response
+   would make live snapshot uids look expunged and plan destructive ops from
+   the gap, so a count mismatch falls back to tier 3 before classification.
 3. **Full envelope sweep** — the pre-incremental behavior: first survey of a
    folder, a resync (uidvalidity changed, the local dir missing, or the
    folder's `.resyncing` marker from an interrupted resync), an old
