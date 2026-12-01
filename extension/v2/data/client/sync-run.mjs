@@ -61,6 +61,9 @@ let onSynced = null;
 // master-password prompt is open — are no-ops.
 let active = null;
 let ridSeq = 0;
+// synchronous re-entry latch for requestSync (see the guard there):
+// `active` is pinned only after several awaits, too late for a double click
+let submitting = false;
 
 /**
  * Resolves a client-side account id (the granted-directory slug) or a
@@ -475,9 +478,23 @@ function onMessage(msg) {
  * @param {string} [opts.dir] sync only this folder of the account
  */
 export async function requestSync(accountId, {dir} = {}) {
-  if (active) {
+  // synchronous re-entry latch: `active` is pinned only AFTER the awaits
+  // below (stored-run read, registry lookup, storage read, a possible
+  // master-password prompt) — a double click must not slip through that
+  // window and submit the run twice
+  if (active || submitting) {
     return;
   }
+  submitting = true;
+  try {
+    await submitSync(accountId, {dir});
+  }
+  finally {
+    submitting = false;
+  }
+}
+
+async function submitSync(accountId, {dir} = {}) {
   // a recorded run from another window (or before a reload): settle it
   // first — a still-running one re-pins and blocks the new submit, a
   // finished one shows its outcome and gives way

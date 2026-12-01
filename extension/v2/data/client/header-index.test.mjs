@@ -250,7 +250,7 @@ const jsonOf = files => JSON.parse(files.get(INDEX));
 }
 
 // ---- 7c. duplicate uids (interloper beside the live message): direct parse,
-//         never indexed, never served from the index ------------------------
+//         never indexed, and the verdict PERSISTED so subset reads stay safe
 {
   const {fs, files} = makeFs();
   files.set(UIDVALIDITY, '42\n');
@@ -262,32 +262,27 @@ const jsonOf = files => JSON.parse(files.get(INDEX));
   assert.equal(fs.stats.messageReads, 2, 'ambiguous rows always parse directly');
   assert.equal(rows[0].subject, 'hello', 'each keeps its OWN headers');
   assert.equal(rows[1].subject, 'later');
-  assert.equal(files.get(INDEX), undefined, 'never indexed (nothing cacheable, no file written)');
-  // warm read: the persisted ambiguity verdict binds subset reads — the
-  // cached entry (which may belong to the OTHER file) is not served
-  const {fs: fs2, files: files2} = makeFs();
-  files2.set(UIDVALIDITY, '42\n');
-  files2.set(`${DIR}/cur/5.eml`, M1);
-  files2.set(`${DIR}/cur/5x.eml`, M3);
-  files2.set(INDEX, JSON.stringify({
-    version: 1,
-    uidvalidity: 42,
-    messages: {5: ['WRONG', 'WRONG', 'WRONG', 'WRONG', null, null]},
-    ambiguous: [5]   // a full-folder read saw the pair and marked the uid
-  }));
-  const rows2 = [{...dup(5), entry: {uid: 5, path: `${DIR}/cur/5.eml`, maildir: {dir: DIR}}}];   // subset
-  await hydrateMeta(rows2, fs2);
-  assert.equal(fs2.stats.messageReads, 1, 'ambiguous uid parses directly even on a subset read');
-  assert.equal(rows2[0].subject, 'hello', 'the other file\'s cached headers are not served');
-  assert.equal(jsonOf(files2).messages['5'][1], 'WRONG', 'the entry itself survives (subset read cannot re-derive)');
+  // the discovery is persisted (the fix): the verdict must bind later
+  // SUBSET reads, which see one file of the pair and cannot re-derive
+  assert.deepEqual(jsonOf(files).ambiguous, [5], 'the verdict is written');
+  assert.deepEqual(jsonOf(files).messages, {}, 'nothing cacheable: no header entries');
+  // a cached entry from BEFORE the interloper appeared (it belongs to the
+  // live message's file) must not be served to the interloper on a subset
+  // read that only sees the interloper's file
+  const persisted = jsonOf(files);
+  persisted.messages['5'] = ['WRONG', 'WRONG', 'WRONG', 'WRONG', null, null];
+  files.set(INDEX, JSON.stringify(persisted));
+  const interloper = {...dup(5), entry: {uid: 5, path: `${DIR}/cur/5x.eml`, maildir: {dir: DIR}}};
+  const before = fs.stats.messageReads;
+  await hydrateMeta([interloper], fs);
+  assert.equal(fs.stats.messageReads - before, 1, 'ambiguous uid parses directly even on a subset read');
+  assert.equal(interloper.subject, 'later', 'the live message\'s cached headers are not served');
+  assert.equal(jsonOf(files).messages['5'][1], 'WRONG', 'the entry itself survives (subset read cannot re-derive)');
   // the next FULL read resolves the pair truth: still ambiguous here → stays
-  const before = fs2.stats.messageReads;
-  await hydrateMeta([
-    {...dup(5), entry: {uid: 5, path: `${DIR}/cur/5.eml`, maildir: {dir: DIR}}},
-    {...dup(5), entry: {uid: 5, path: `${DIR}/cur/5x.eml`, maildir: {dir: DIR}}}
-  ], fs2, {prune: true});
-  assert.deepEqual(jsonOf(files2).ambiguous, [5]);
-  assert.equal(fs2.stats.messageReads - before, 2, 'both rows of the pair parse directly');
+  const before2 = fs.stats.messageReads;
+  await hydrateMeta(rows, fs, {prune: true});
+  assert.deepEqual(jsonOf(files).ambiguous, [5]);
+  assert.equal(fs.stats.messageReads - before2, 2, 'both rows of the pair parse directly');
 }
 
 // ---- 8. rows without an indexable entry parse directly, uncached -----------

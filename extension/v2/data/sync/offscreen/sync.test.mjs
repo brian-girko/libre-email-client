@@ -50,7 +50,7 @@ register('./root-loader.mjs', import.meta.url);
 
 const {md5hex, makeFilename} = await import('../maildir.mjs');
 const {msgidOf} = await import('../snapshot.mjs');
-const {createSync, describeOp} = await import('./sync.mjs');
+const {createSync, describeOp, describeOpGroup} = await import('./sync.mjs');
 // the pull-time routing tests drive the real filter walk (route.mjs — the
 // postal-mime specifier resolves through the loader registered above)
 const {routeMessage} = await import('../filters/route.mjs');
@@ -4014,6 +4014,30 @@ const emptyFolders = () => ({
     'the journal entry carries the pulled message\'s content identity: ' + JSON.stringify(add));
   assert.equal(store.journal.length, 0,
     'the committed run spent its entries (uid 5 is tracked by K now)');
+}
+
+// ---- describeOpGroup: the grouped narration line ---------------------------
+// Math.min(...uids)/Math.max(...uids) used to spread the whole run as
+// arguments: a whole-folder plan (tens of thousands of uids) blew the
+// max-arguments limit and threw mid-narration. The span is now a plain
+// loop, and a huge run must narrate exactly like a small one.
+{
+  const op = uid => ({kind: 'purgeLocal', folder: 'INBOX', uid});
+  assert.equal(describeOpGroup([op(7)]), 'drop  local INBOX/7',
+    'a lone op keeps its describeOp shape');
+  assert.equal(describeOpGroup([op(3), op(4), op(9)]),
+    'drop  local INBOX/3…9 (3 message(s))',
+    'a run of ≥2 collapses into one count/range line');
+  // the regression itself: 200k uids — past every engine's argument limit
+  const huge = Array.from({length: 200000}, (_, i) => op(i + 1));
+  assert.equal(describeOpGroup(huge),
+    'drop  local INBOX/1…200000 (200000 message(s))',
+    'a huge run narrates without throwing');
+  // uids that are not positive numbers stay out of the span (the count
+  // still reports the whole run)
+  assert.equal(describeOpGroup([op(0), op(5), {kind: 'purgeLocal', folder: 'INBOX', uid: 'x'}]),
+    'drop  local INBOX/5 (3 message(s))',
+    'non-positive uids stay out of the span');
 }
 
 console.log('sync.test: all scenarios pass');

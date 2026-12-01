@@ -230,15 +230,25 @@ function sameGroup(a, b) {
  * describeOp shape; a run of ≥2 collapses into a single count/range line
  * (per-message loop narration would otherwise flood the log pane).
  */
-function describeOpGroup(run) {
+export function describeOpGroup(run) {
   if (run.length === 1) {
     return describeOp(run[0]);
   }
   const op = run[0];
   const n = run.length;
   const uids = run.map(o => Number(o.uid) || 0).filter(u => u > 0);
-  const min = uids.length ? Math.min(...uids) : null;
-  const max = uids.length ? Math.max(...uids) : null;
+  // no spread: Math.min(...uids) on a huge run (a whole-folder purge,
+  // tens of thousands of uids) blows the max-arguments limit and throws
+  let min = null;
+  let max = null;
+  for (const u of uids) {
+    if (min === null || u < min) {
+      min = u;
+    }
+    if (max === null || u > max) {
+      max = u;
+    }
+  }
   const span = min == null ? '' : min === max ? `/${min}` : `/${min}…${max}`;
   const bytes = run.reduce((sum, o) => sum + (Number(o.size) || 0), 0);
   const size = bytes > 0 ? `, ~${humanBytes(bytes)}` : '';

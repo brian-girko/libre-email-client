@@ -816,6 +816,23 @@ export function initSyncPanel(syncView, promptEl, opts = {}) {
    * always safe.
    */
   async function runFilterJob(kind, accountId, dir, detail) {
+    // one walk at a time — claimed BEFORE the first await: the button pin
+    // (applyPending) only lands later, and a double click would otherwise
+    // start two walks through the loadFilters/openStore window
+    if (filterRunning) {
+      return;
+    }
+    filterRunning = true;
+    try {
+      await runFilterJobBody(kind, accountId, dir, detail);
+    }
+    finally {
+      filterRunning = false;
+      applyPending();
+    }
+  }
+
+  async function runFilterJobBody(kind, accountId, dir, detail) {
     const picked = findAccount(accountId);
     if (!picked) {
       syncView.setStatus('account "' + accountId + '" is not configured (options page)');
@@ -878,7 +895,6 @@ export function initSyncPanel(syncView, promptEl, opts = {}) {
     // log(content, cls) → the pane's 'filter' type ('' plain, 'hint',
     // 'warn', 'system' bordered — the run.mjs output contract)
     const note = (content, cls = '') => syncView.localNote(content, cls, 'filter');
-    filterRunning = true;
     applyPending();
     const t0 = Date.now();
     try {
@@ -942,7 +958,6 @@ export function initSyncPanel(syncView, promptEl, opts = {}) {
       note('filter run FAILED: ' + (e?.stack || e), 'warn');
     }
     finally {
-      filterRunning = false;
       applyPending();
     }
   }
@@ -953,8 +968,22 @@ export function initSyncPanel(syncView, promptEl, opts = {}) {
       await runFilterJob(kind, accountId, dir, e.detail);
       return;
     }
+    // pin NOW, before any await: for the destructive discard this pin is
+    // the dedupe (the button disables while its job is pending), and
+    // resolveSyncAccount / confirmDiscard below are awaits — a double
+    // click would otherwise pass through that window and submit twice.
+    // Queued sync kinds fold in the engine's queue, so their pin is
+    // bookkeeping only (setPendingButtons never disables those buttons).
+    const rid = 'job-' + Date.now().toString(36) + '-' + (++ridSeq);
+    pendingRids.set(rid, BTN_OF_KIND.get(kind));
+    applyPending();
+    const unpin = () => {
+      pendingRids.delete(rid);
+      applyPending();
+    };
     const picked = findAccount(accountId);
     if (!picked) {
+      unpin();
       syncView.setStatus('account "' + accountId + '" is not configured (options page)');
       return;
     }
@@ -964,43 +993,40 @@ export function initSyncPanel(syncView, promptEl, opts = {}) {
       ? (Array.isArray(dirs) ? dirs : []).filter(d => typeof d === 'string' && d)
       : null;
     if (kind === 'sync-dirs' && !dirtyDirs.length) {
+      unpin();
       return;
     }
     const account = await resolveSyncAccount(picked);
     if (!account) {
+      unpin();
       return;
     }
-    // dedupe happens per view, not in the queue: one job keeps ITS button
-    // pinned until it is done — other views may submit the same thing
-    const rid = 'job-' + Date.now().toString(36) + '-' + (++ridSeq);
-    const btnOf = BTN_OF_KIND.get(kind);
-    if (kind !== 'discard' || await confirmDiscard(account)) {
-      pendingRids.set(rid, btnOf);
-      applyPending();
-      // bare:true — this is the ONE unfiltered submitter: the sync
-      // interface's filter row stays manual (the worker's default-on
-      // filter attach applies to every other 'sync-request' source)
-      const payload = {type: 'sync-request', rid, kind, account, dir, bare: true};
+    if (kind === 'discard' && !(await confirmDiscard(account))) {
+      unpin();
+      return;
+    }
+    // bare:true — this is the ONE unfiltered submitter: the sync
+    // interface's filter row stays manual (the worker's default-on
+    // filter attach applies to every other 'sync-request' source)
+    const payload = {type: 'sync-request', rid, kind, account, dir, bare: true};
+    if (kind === 'sync-dirs') {
+      payload.dirs = dirtyDirs;
+    }
+    const res = await chrome.runtime.sendMessage(payload)
+      .catch(err => ({ok: false, error: err?.message || String(err)}));
+    if (!res?.ok || res?.started === false) {
+      // never enqueued: unpin and explain
+      unpin();
+      syncView.setStatus(
+        'request rejected: ' + (res?.reason || res?.error || 'unknown')
+      );
+    }
+    else {
+      syncView.setStatus(null);
       if (kind === 'sync-dirs') {
-        payload.dirs = dirtyDirs;
-      }
-      const res = await chrome.runtime.sendMessage(payload)
-        .catch(err => ({ok: false, error: err?.message || String(err)}));
-      if (!res?.ok || res?.started === false) {
-        // never enqueued: unpin and explain
-        pendingRids.delete(rid);
-        applyPending();
-        syncView.setStatus(
-          'request rejected: ' + (res?.reason || res?.error || 'unknown')
-        );
-      }
-      else {
-        syncView.setStatus(null);
-        if (kind === 'sync-dirs') {
-          // the store self-clears the picked dirs at enqueue: re-read now
-          // so the suggested line empties (and the button disables) at once
-          refreshDirty().catch(() => {});
-        }
+        // the store self-clears the picked dirs at enqueue: re-read now
+        // so the suggested line empties (and the button disables) at once
+        refreshDirty().catch(() => {});
       }
     }
   });

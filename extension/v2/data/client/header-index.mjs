@@ -192,9 +192,20 @@ async function fillGroup(rows, fs, {prune = false, onProgress = null} = {}) {
   const perReadAmbiguous = new Set(
     [...byUid].flatMap(([uid, list]) => list.length > 1 ? [uid] : [])
   );
-  const ambiguous = new Set([...(index?.ambiguous ?? []), ...perReadAmbiguous]);
-
+  // the verdict is built ON the prior one, and every addition marks dirty:
+  // a read that discovers a new pair must persist it, or a later subset
+  // read seeing one file of the pair would serve the other file's cached
+  // headers to the interloper (a subset read cannot re-derive the truth —
+  // the persisted set is the only protection it has). Un-ambiguating stays
+  // the full read's job below.
+  const ambiguous = new Set(index?.ambiguous ?? []);
   let dirty = false;
+  for (const uid of perReadAmbiguous) {
+    if (!ambiguous.has(uid)) {
+      ambiguous.add(uid);
+      dirty = true;
+    }
+  }
   if (index && prune) {
     // full-folder read: uids no longer on disk leave the index (moved away,
     // purged, \Deleted). Set-built once — the prune is linear, not per-key
@@ -211,16 +222,6 @@ async function fillGroup(rows, fs, {prune = false, onProgress = null} = {}) {
       // stays ambiguous only while this read still sees it doubled
       if (!live.has(Number(uid)) || !perReadAmbiguous.has(uid)) {
         ambiguous.delete(uid);
-        dirty = true;
-      }
-    }
-  }
-  else if (index) {
-    // subset read: ambiguity can only grow (a pair discovered here binds
-    // later reads; un-ambiguating is the full read's job)
-    for (const uid of perReadAmbiguous) {
-      if (!ambiguous.has(uid)) {
-        ambiguous.add(uid);
         dirty = true;
       }
     }

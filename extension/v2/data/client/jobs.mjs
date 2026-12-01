@@ -193,9 +193,10 @@ function cancel(id) {
       logger.remove(id);
       return true;
     }
-    // a running job cannot be interrupted mid-flight (cancellation only
-    // removes pending jobs); running jobs finish on their own
-    return false;
+    // a running job is not in `pending`: it cannot be interrupted
+    // mid-flight (cancellation only removes pending jobs) and simply
+    // falls through to the loop-end false. NOT finding the id here must
+    // not stop the scan — it may be pending in a LATER account's queue.
   }
   return false;
 }

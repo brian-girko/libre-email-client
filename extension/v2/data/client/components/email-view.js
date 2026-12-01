@@ -369,6 +369,12 @@ class EmailView extends HTMLElement {
   }
 
   disconnectedCallback() {
+    // removal must also kill a parse in flight: #parseToken only bumps
+    // when a NEW raw arrives, so a MIME parse finishing after the card
+    // left the DOM would otherwise still allocate the iframe, the blob
+    // URLs (pushed after #cleanup emptied the list — never revoked) and
+    // a ResizeObserver observing the detached document
+    ++this.#parseToken;
     this.#cleanup();
   }
 
