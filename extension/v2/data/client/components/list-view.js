@@ -329,7 +329,7 @@ class ListView extends HTMLElement {
         .grid {
           flex: 1 0 auto;
           display: grid;
-          grid-template-columns: auto auto auto auto auto minmax(0, 1fr) max-content;
+          grid-template-columns: auto auto auto auto auto clamp(calc(88px * var(--font-scale, 1)), 20%, calc(180px * var(--font-scale, 1))) minmax(0, 1fr) max-content;
           align-content: start;
           align-items: center;
           padding: calc(4px * var(--font-scale, 1));
@@ -412,7 +412,6 @@ class ListView extends HTMLElement {
         }
         .sender {
           min-width: 0;
-          max-width: min-content;
           overflow: hidden;
           text-overflow: ellipsis;
           white-space: nowrap;
