@@ -21,7 +21,10 @@
 //            dirty store lists for that account. A full run is
 //            deliberately avoided here: 'sync' resets the account's
 //            full timer, and a full op would wipe dir marks that landed
-//            after the job was read — wrong for an early alarm.
+//            after the job was read — wrong for an early alarm. An
+//            offline fire postpones the same way the full cadence does:
+//            the alarm re-arms 30s out and re-checks until the network
+//            is back — marks survive untouched either way.
 //
 //   full   — every configured account gets its own
 //            'sync.auto.full.<id>' alarm, keyed on the registry id
@@ -37,14 +40,20 @@
 //            consecutive failure, capped at the full cadence — a clean
 //            FULL run (the engine's terminal 'sync-job-settled'
 //            broadcast) wipes the strikes. Connectivity is part of the
-//            loop: an offline
-//            browser skips the submit (a doomed job would only burn
-//            the engine's connect timeout) and waits out its cadence —
-//            with one shortcut: a return from idle/locked (a real
-//            worker wake; service workers never receive the web's
-//            'online' event) pulls every armed full alarm forward to
-//            the retry delay, strike-informed, so a flapping network
-//            backs off too. A
+//            loop: before every submit navigator.onLine is read
+//            (fail-open — an environment without it, tests, runs as
+//            online); an offline browser does not submit (a doomed job
+//            would only burn the engine's connect timeout) — the cycle
+//            is POSTPONED onto the alarm floor instead (this alarm
+//            re-armed 30s out), and every re-fire re-checks until the
+//            network is back, then submits and resumes the normal
+//            cadence: no strike, no page-side event, no keep-alive —
+//            just a warning line per postpone. A return from
+//            idle/locked (a real worker wake; service workers never
+//            receive the web's 'online' event) still pulls every armed
+//            full alarm forward to the retry delay, strike-informed, so
+//            a flapping network backs off too — a postpone alarm is
+//            already due inside that floor and is left alone. A
 //            manual full sync
 //            (client combo or sync interface — both arrive as a
 //            'sync-request', which this module eavesdrops on) resets
@@ -103,7 +112,9 @@
 // the account's dirty alarm, so dirs left holding pending moves resync on
 // the dirty cadence. A return from idle/locked pulls every armed full
 // alarm forward to the strike-backed retry delay — the accounts that
-// skipped or failed while offline stop waiting out their cadence (a
+// FAILED while offline stop waiting out their cadence (an offline skip
+// no longer waits at all: it postpones itself to the 30s alarm floor,
+// so only a run that failed ON the network needs the pull-forward; a
 // worker wake: the web's 'online' event never reaches a service
 // worker, and cannot wake one).
 // The context menu adds two more: a full sweep ('Sync Now') and a badge
@@ -113,7 +124,13 @@
 // with no alarm). Two more triggers use that same badge sweep: the
 // options page's badge 'Check now' and the wake from idle/locked
 // ('sync.auto.idleEnabled') — a return from idle counts the badge
-// folders instead of running a full account sweep.
+// folders instead of running a full account sweep. Offline, the badge
+// sweep postpones too — onto its own fixed 'sync.auto.badge.postpone'
+// alarm (one for the whole sweep, no account id): every 30s re-fire
+// re-checks navigator.onLine, and the first online fire drops the
+// alarm and runs the sweep; any ONLINE sweep run (idle end, menu,
+// 'Check now') consumes a leftover postpone alarm as its first chained
+// step, so a stale timer can never fire a duplicate sweep.
 
 'use strict';
 
@@ -153,6 +170,21 @@ const MIN_FULL_S = 300;
 // undeliverable delay)
 const RETRY_S = 60;
 
+// the offline-postpone interval: before every submit navigator.onLine
+// is read, and an offline browser postpones its cycle onto this floor —
+// the smallest alarm delay Chrome delivers without pushing it out to
+// 30s anyway. Each postponed fire re-checks and re-arms until the
+// network is back; no page-side 'online' event (a service worker never
+// receives it) and no keep-alive — just a warning line per postpone.
+const NETWAIT_S = 30;
+
+// the badge sweep's postpone alarm: one fixed name for the whole sweep
+// (no account id — the sweep is account-multiplexed by the trigger).
+// It exists ONLY while offline: the first online fire — or any online
+// sweep run — consumes it, so a stale timer can never double-fire the
+// sweep behind a trigger that already ran.
+const BADGE_POSTPONE = 'sync.auto.badge.postpone';
+
 // return-from-idle trigger threshold: 10 minutes of inactivity — the
 // onStateChanged detection interval (seconds; re-asserted per wake)
 const IDLE_SECONDS = 600;
@@ -165,6 +197,21 @@ catch (e) {
 }
 
 let chain = Promise.resolve();   // scheduled submissions never run concurrently
+
+// --------------------------------------------------------- connectivity
+
+/**
+ * The connectivity read every submit gate rides on. navigator is read
+ * fail-open — anything but an explicit `false` runs as online: an
+ * environment without navigator at all (older tests), and hosts that
+ * expose a navigator without an onLine read (node) too. A captive
+ * portal answers 'true' just like any OS-level lie: the engine's own
+ * connect timeout is the next line of defense, and a failed run
+ * strikes like any other.
+ */
+function online() {
+  return typeof navigator === 'undefined' || navigator.onLine !== false;
+}
 
 // ------------------------------------------------------------- settings
 
@@ -201,9 +248,13 @@ async function logNextRuns(tag) {
     ]);
     const rows = [];
     for (const alarm of all.filter(a => isOurs(a.name))) {
-      const kind = alarm.name.startsWith(DIRTY_PREFIX) ? 'dirty' : 'full';
-      const acc = findAccount(accounts, alarm.name.slice(
-        (kind === 'dirty' ? DIRTY_PREFIX : FULL_PREFIX).length));
+      // the badge postpone carries no account id — nothing to resolve
+      const kind = alarm.name === BADGE_POSTPONE
+        ? 'badge-wait'
+        : alarm.name.startsWith(DIRTY_PREFIX) ? 'dirty' : 'full';
+      const acc = kind === 'badge-wait' ? null : findAccount(accounts,
+        alarm.name.slice(kind === 'dirty' ? DIRTY_PREFIX.length
+                                          : FULL_PREFIX.length));
       const when = alarm.scheduledTime
         ? new Date(alarm.scheduledTime).toISOString()
         : 'no scheduledTime';
@@ -333,11 +384,21 @@ function pendingRidSeen(rid) {
 
 /** whether an alarm name is one of ours (other modules' are untouched) */
 function isOurs(name) {
-  return name.startsWith(DIRTY_PREFIX) || name.startsWith(FULL_PREFIX);
+  return name.startsWith(DIRTY_PREFIX) || name.startsWith(FULL_PREFIX) ||
+    name === BADGE_POSTPONE;
 }
 
-/** whether one of ours belongs to a kind whose periodic sync is disabled */
+/** whether one of ours belongs to a kind whose periodic sync is disabled.
+ * The badge postpone is NOT a periodic kind: it exists only while an
+ * offline sweep waits for the network, and its gates (the master switch,
+ * the badge switches) are checked at its own fire — so the kind loop
+ * leaves it alone and a dirty/full toggle cannot erase a pending
+ * connectivity wait. The wholesale disabled-clear (boot, !cfg.enabled)
+ * still reaches it, and clearSchedules sweeps it with the rest. */
 function isOursDisabledKind(alarm, cfg) {
+  if (alarm.name === BADGE_POSTPONE) {
+    return false;
+  }
   return alarm.name.startsWith(FULL_PREFIX)
     ? !cfg.fullEnabled
     : !cfg.dirtyEnabled;
@@ -467,6 +528,19 @@ function jobDirty(alarm) {
       return;   // disabled since the arm: marks stay, nothing runs
     }
     const id = alarm.name.slice(DIRTY_PREFIX.length);
+    // offline: submitting would burn the engine's connect timeout and
+    // hand the dirs back as one strike each — postpone instead: this
+    // alarm re-arms to the postpone floor and every re-fire re-checks
+    // navigator.onLine until the network is back, then the resync
+    // submits. Marks stay the whole time (only the engine's acceptance
+    // broadcast clears them), so nothing is lost by waiting.
+    if (!online()) {
+      await armDirty(id, NETWAIT_S * 1000,
+        'dirty postponed (offline) ' + id).catch(() => {});
+      dlog('scheduler', '[scheduler] dirty:', id,
+        '— offline, resync postponed', NETWAIT_S + 's');
+      return;
+    }
     let acc;
     try {
       acc = findAccount(await registry(), id);
@@ -566,11 +640,14 @@ function jobDirty(alarm) {
 
 /**
  * The raw full-account run body, shared by every trigger — NEVER enqueues
- * itself: re-arm the next cadence FIRST (a manual/triggered run resets
- * THAT account's timer like a manual sync always has), then submit. A
- * skipped password — or an offline browser, where the job would only
- * burn the engine's connect timeout — retires the cycle right after the
- * re-arm; a run that fails BEFORE it can be enqueued (the submit
+ * itself: re-arm the next alarm FIRST (a manual/triggered run resets
+ * THAT account's timer like a manual sync always has), then submit. The
+ * re-arm is connectivity-aware: an offline browser re-arms to the
+ * POSTPONE floor (NETWAIT_S) instead of the cadence and retires the
+ * cycle — every re-fire re-checks navigator.onLine until the network is
+ * back, then the run submits and the cadence re-arms from that run. A
+ * skipped password retires the cycle right after the (cadence) re-arm;
+ * a run that fails BEFORE it can be enqueued (the submit
  * throws, or the engine refuses it inside the Stop window) counts one
  * strike HERE and pulls the just-armed alarm forward to the
  * strike-backed retry delay (see fullRunFailed). A run that fails
@@ -588,20 +665,24 @@ function jobDirty(alarm) {
  *   semantics and badge state BEFORE arming
  */
 async function submitFull(acc, cfg, tag, passValue) {
+  // offline BEFORE the cadence re-arm: the engine would accept the job
+  // and die on the IMAP connect, so the cycle is POSTPONED instead of
+  // skipped-and-waited-out — this alarm re-arms to the postpone floor
+  // and every re-fire re-checks navigator.onLine until the network is
+  // back, then the run submits and re-arms the normal cadence from
+  // there. No strike (no doomed job was sent — the loop IS the retry);
+  // an idle/locked-return catch-up leaves a postpone alarm alone: it is
+  // already due inside the retry floor, and a pull-forward would only
+  // push it back.
+  if (!online()) {
+    await armFull(acc.id, NETWAIT_S * 1000, tag + ' postponed (offline)');
+    dlog('scheduler', '[scheduler]', tag, acc.name || acc.id,
+      '— offline, cycle postponed', NETWAIT_S + 's');
+    return;
+  }
   await armFull(acc.id, cfg.fullMs, tag);
   if (passValue == null) {
     return;   // unresolvable password: skipped, retried next cycle
-  }
-  // offline: the engine would accept the job and die on the IMAP
-  // connect — skip here; the run waits out its cadence unless a wake
-  // (an idle/locked return, or the next startup) pulls the already
-  // re-armed alarm forward to the retry delay (catchUpOverdueFulls).
-  // navigator is read fail-open: an environment without it (tests)
-  // runs as online.
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    dlog('scheduler', '[scheduler]', tag, acc.name || acc.id,
-      '— offline, skipping this cycle');
-    return;
   }
   let res;
   try {
@@ -743,6 +824,48 @@ function jobFull(alarm) {
 }
 
 /**
+ * The badge sweep's offline-postpone alarm fired — the sweep armed it
+ * instead of submitting doomed jobs while the browser was offline. The
+ * alarm exists ONLY while the sweep waits for the network: on the first
+ * online fire it is consumed (dropped) and the sweep runs under its own
+ * cause; still offline, the postpone continues (re-arm to the floor).
+ * Gates are re-checked per fire so toggles never need a restart: the
+ * master switch or the badge switch off drops the alarm instead of
+ * re-arming (the wholesale boot clear covers the rest). A sweep that
+ * ran ONLINE in the meantime has already cleared this name — the drop
+ * here is a harmless no-op on an alarm that no longer exists.
+ */
+function jobBadgePostpone(alarm) {
+  const task = chain.then(async () => {
+    const cfg = await settings();
+    const storage = await chrome.storage.local
+      .get('badge.enabled')
+      .catch(() => ({}));
+    if (!cfg.enabled || storage['badge.enabled'] === false) {
+      await dropAlarm(alarm.name);   // gated off since the arm: wait over
+      return;
+    }
+    if (!online()) {
+      await chrome.alarms.create(alarm.name,
+        {when: Date.now() + NETWAIT_S * 1000}).catch(() => {});
+      dlog('scheduler', '[scheduler] badge postpone: still offline —',
+        're-armed', NETWAIT_S + 's');
+      return;
+    }
+    await dropAlarm(alarm.name);   // consume: the sweep runs from here
+    // fire-and-forget ON PURPOSE: syncBadgeDirs queues its own task on
+    // the chain this task is already running inside — awaiting it here
+    // would deadlock the chain (the sweep would wait for a tail that
+    // waits for THIS task). Its own error handling logs any failure.
+    syncBadgeDirs('badge postpone end');
+  });
+  chain = task.catch(() => {});
+  return task.catch(e =>
+    dlog('scheduler', '[scheduler] badge postpone task failed:',
+      e?.message || e));
+}
+
+/**
  * One sweep entry: resolve the password BEFORE arming, so the badge
  * shows the key the moment an unresolvable account is hit. A null
  * password still re-arms the cadence (retried next cycle) but submits
@@ -824,7 +947,8 @@ function runAllAccounts(cause) {
  * The badge recounts by itself: every settled run broadcasts
  * 'sync-refresh', which /badge.mjs consumes.
  * @param {string} cause what asked for the runs ('menu', 'badge check',
- *   'idle end')
+ *   'idle end', 'badge postpone end' — the offline-postpone alarm's first
+ *   online fire)
  * @returns {Promise<number>} how many jobs the engine accepted (0 when
  *   nothing was worth syncing or something failed before any job went out)
  */
@@ -838,6 +962,21 @@ function syncBadgeDirs(cause) {
     if (storage['badge.enabled'] === false) {
       return 0;   // badge off: its folders are not a scope worth syncing
     }
+    // offline: no doomed submits (they would each burn the engine's
+    // connect timeout) — postpone the whole sweep onto the fixed
+    // badge-postpone alarm; its re-fires re-check navigator.onLine and
+    // the first online fire drops the alarm and runs the sweep. ONLINE,
+    // consume any leftover postpone alarm first: a sweep that is about
+    // to run must not leave a stale timer behind that would fire a
+    // duplicate sweep within the next postpone interval.
+    if (!online()) {
+      await chrome.alarms.create(BADGE_POSTPONE,
+        {when: Date.now() + NETWAIT_S * 1000}).catch(() => {});
+      dlog('scheduler', '[scheduler]', cause,
+        '— offline, badge sweep postponed', NETWAIT_S + 's');
+      return 0;
+    }
+    await dropAlarm(BADGE_POSTPONE);
     const registryAccounts = await registry();
     const jobs = [];
     const needed = await getNeeded().catch(e => {
@@ -980,6 +1119,14 @@ const booting = (async () => {
         droppedDisabled, 'alarm(s)');
     }
     for (const alarm of existing) {
+      // the badge postpone carries no account id and survives boots —
+      // it self-gates on fire (re-armed while the sweep waits for the
+      // network, consumed by the first online fire or sweep), so the
+      // per-account stale checks below must not see it as a full alarm
+      // whose 'badge.postpone' suffix resolves to no account
+      if (alarm.name === BADGE_POSTPONE) {
+        continue;
+      }
       const key = alarm.name.startsWith(DIRTY_PREFIX)
         ? alarm.name.slice(DIRTY_PREFIX.length)
         : alarm.name.slice(FULL_PREFIX.length);
@@ -1060,26 +1207,33 @@ booting.then(async () => {
   }
 }).catch(() => {});
 
-// An offline skip waits out its cadence by default; this pulls it
-// short. Service workers never see the web's 'online' event (it is not
+// A full cycle that FAILED on the network waits out its strike-backed
+// retry delay; this pulls the wait short when the worker is awake and
+// online. (An offline SKIP no longer waits at all — it postpones its
+// alarm to the NETWAIT_S floor and re-checks on every fire, so there is
+// nothing here to pull for it; a postpone alarm is already due inside
+// the retry floor and would only be pushed back by a re-arm, so the
+// loop below leaves it alone with the other too-soon alarms.) Service
+// workers never see the web's 'online' event (it is not
 // in the ServiceWorkerGlobalScope event list, and a terminated worker
 // has no event loop for the spec's global task to fire into), so the
 // catch-up rides the wake reasons the worker DOES get: the idle/locked
 // return below and the startup sweep. When the worker is awake and
 // online, every armed full alarm whose wait outlasts the
 // strike-informed retry delay is pulled forward — an account that
-// skipped for being offline retries within the minute once someone is
-// back, without touching the "re-arm first" semantics of the runs (no
-// immediate sweep: the pulled alarm fires into the regular chain).
-// Strike-informed, so a flapping network cannot defeat the failure
-// backoff: an account with strikes pulls forward only to the SAME
-// delay its failures already backed off to. Only forward: an alarm due
-// sooner than the retry delay — or already overdue (a slept machine's
-// alarms deliver on resume) — is left alone.
+// failed (on the network or otherwise) retries within the minute once
+// someone is back, without touching the "re-arm first" semantics of
+// the runs (no immediate sweep: the pulled alarm fires into the
+// regular chain). Strike-informed, so a flapping network cannot defeat
+// the failure backoff: an account with strikes pulls forward only to
+// the SAME delay its failures already backed off to. Only forward: an
+// alarm due sooner than the retry delay — or already overdue (a slept
+// machine's alarms deliver on resume) — is left alone.
 async function catchUpOverdueFulls(cause) {
   await booting;
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    return;   // still offline: nothing to pull
+  if (!online()) {
+    return;   // still offline: nothing to pull — postpone alarms
+              // re-check on their own fires
   }
   const cfg = await settings();
   if (!cfg.enabled || !cfg.fullEnabled) {
@@ -1122,7 +1276,10 @@ chrome.alarms.onAlarm.addListener(alarm => {
   if (!isOurs(alarm?.name)) {
     return;
   }
-  if (alarm.name.startsWith(DIRTY_PREFIX)) {
+  if (alarm.name === BADGE_POSTPONE) {
+    jobBadgePostpone(alarm);
+  }
+  else if (alarm.name.startsWith(DIRTY_PREFIX)) {
     jobDirty(alarm);
   }
   else {
@@ -1139,14 +1296,17 @@ chrome.runtime.onStartup.addListener(() => {
       dlog('scheduler', '[scheduler] startup sync failed:', e?.message || e));
 });
 
-// the computer came back from idle/locked: the offline catch-up
-// (catchUpOverdueFulls — a real worker wake, so accounts that skipped
-// for being offline stop waiting out their cadence) and a badge sweep
-// ('Update Badge Now'), on the transition only. The full cadence keeps
-// its own rhythm beyond the catch-up (no extra re-arm here). The
-// previous idle state lives in chrome.storage.session (a service worker
-// restarts lose memory); with no recorded state the event is just
-// noted — a fresh worker must not guess a transition.
+// the computer came back from idle/locked: the failed-run catch-up
+// (catchUpOverdueFulls — a real worker wake, so accounts whose runs
+// FAILED on the network stop waiting out their retry delay) and a badge
+// sweep ('Update Badge Now'), on the transition only. Offline, both
+// paths are self-sufficient: the catch-up returns early and the sweep
+// postpones itself onto its own alarm — every postponed cycle starts
+// fetching within one postpone interval of the network coming back.
+// The full cadence keeps its own rhythm beyond the catch-up (no extra
+// re-arm here). The previous idle state lives in chrome.storage.session
+// (a service worker restarts lose memory); with no recorded state the
+// event is just noted — a fresh worker must not guess a transition.
 const IDLE_STATE = 'sync.auto.idleState';
 
 chrome.idle.onStateChanged.addListener(state => {
@@ -1391,3 +1551,11 @@ function clearSchedules() {
 }
 
 export {clearSchedules, runAllAccounts, syncBadgeDirs};
+
+// Test surface: the postpone loop is unit-testable under plain node
+// (chrome and navigator are stubbed by the test). chainTail() returns
+// the CURRENT serialization tail — awaiting it drains every task queued
+// so far, with no side effect of its own.
+export const _test = {
+  chainTail: () => chain
+};
