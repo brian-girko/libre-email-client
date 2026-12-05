@@ -110,15 +110,25 @@ async function messageTime(parsed, entry, store) {
  *   the stored list (shown as 'of Filter N' in match lines); null/absent
  *   omits the filter number (single-filter runs)
  * @param {Function} [opts.log] log(content, cls)
+ * @param {Function} [opts.onEvent] structured per-message hook —
+ *   {kind: 'unreadable'|'unparseable'|'match'|'self-target'|'moved'|
+ *   'move-failed', uid, subject?, dest?, filterNo?, why?} — the caller's
+ *   audit feed (the log lines stay the human-facing output)
  * @returns {Promise<{candidates: number, matched: number, moved: number,
  *            kept: number}>} kept = matches anchored by the stop action
  */
 export async function runFilter(store, {
   dir, filter, accountId = null, scope = 'unread', dry = false,
-  filterNo = null, log = () => {}
+  filterNo = null, log = () => {}, onEvent = null
 } = {}) {
   const res = {candidates: 0, matched: 0, moved: 0, kept: 0};
   const stop = filter?.action === 'stop';
+  const emit = event => {
+    try {
+      onEvent?.(event);
+    }
+    catch {}
+  };
   if (!filter || typeof filter !== 'object' ||
       typeof filter.query !== 'string' || (!stop && !filter.folder)) {
     log('filter run: the selected filter is not runnable (no query or destination folder)', 'warn');
@@ -178,11 +188,13 @@ export async function runFilter(store, {
     }
     catch (e) {
       log(`filter ${dir}: unreadable file ${entry.fileName}: ${e?.message || e}`, 'warn');
+      emit({kind: 'unreadable', uid, why: e?.message || String(e)});
       continue;
     }
     const parsed = await parseMessage(raw);
     if (!parsed.ok) {
       log(`filter ${dir}: unparseable file ${entry.fileName} — skipped`, 'warn');
+      emit({kind: 'unparseable', uid, why: parsed.reason});
       continue;
     }
     if (cutoff != null) {
@@ -208,8 +220,12 @@ export async function runFilter(store, {
       log(`${subj}-> ${lines} -> ${stop ? 'stop filters (nothing moved)' : dest}`);
       if (stop) {
         res.kept++;   // a match ends here: nothing to rename
+        emit({kind: 'match', uid, action: 'stop', dest: null,
+          filterNo, subject: parsed.msg.subject ?? ''});
         continue;
       }
+      emit({kind: 'match', uid, action: 'move', dest,
+        filterNo, subject: parsed.msg.subject ?? ''});
       hits.push({uid, entry});
     }
   }
@@ -239,9 +255,11 @@ export async function runFilter(store, {
       // sync engine replays as a server MOVE on its next run
       await store.moveMessage(dir, entry, dest, uid, {keepFmd5: true});
       moved++;
+      emit({kind: 'moved', uid, dest});
     }
     catch (e) {
       log(`move ${dir}/${uid} FAILED: ${e?.message || e} — file kept: ${entry.fileName}`, 'warn');
+      emit({kind: 'move-failed', uid, dest, why: e?.message || String(e)});
     }
   }
   res.moved = moved;
@@ -278,6 +296,10 @@ export async function runFilter(store, {
  *   position in the stored list (shown as 'of Filter N'); null/absent
  *   or a non-finite result omits the filter number
  * @param {Function} [opts.log] log(content, cls)
+ * @param {Function} [opts.onEvent] structured per-message hook —
+ *   {kind: 'unreadable'|'unparseable'|'match'|'self-target'|'moved'|
+ *   'move-failed', uid, action?, subject?, dest?, filterNo?, why?} —
+ *   the caller's audit feed (the log lines stay the human output)
  * @returns {Promise<{candidates: number, matched: number, moved: number,
  *            kept: number}>} kept = messages anchored in dir by a 'stop'
  *   winner (protected from later filters) or by a move winner whose
@@ -285,9 +307,15 @@ export async function runFilter(store, {
  */
 export async function runAllFilters(store, {
   dir, filters, accountId = null, scope = 'unread', dry = false,
-  onlyUids = null, filterNoOf = null, log = () => {}
+  onlyUids = null, filterNoOf = null, log = () => {}, onEvent = null
 } = {}) {
   const res = {candidates: 0, matched: 0, moved: 0, kept: 0};
+  const emit = event => {
+    try {
+      onEvent?.(event);
+    }
+    catch {}
+  };
   const list = Array.isArray(filters) ? filters : [];
   if (!dir) {
     log('filter run: no source dir', 'warn');
@@ -341,11 +369,13 @@ export async function runAllFilters(store, {
       }
       catch (e) {
         log(`filter ${dir}: unreadable file ${entry.fileName}: ${e?.message || e}`, 'warn');
+        emit({kind: 'unreadable', uid, why: e?.message || String(e)});
         continue;
       }
       const parsed = await parseMessage(raw);
       if (!parsed.ok) {
         log(`filter ${dir}: unparseable file ${entry.fileName} — skipped`, 'warn');
+        emit({kind: 'unparseable', uid, why: parsed.reason});
         continue;
       }
       if (cutoff != null) {
@@ -396,15 +426,18 @@ export async function runAllFilters(store, {
       if (stop) {
         log(`${subj}-> ${lines} -> stop filters (message stays in "${dir}" — later filters skipped)`);
         res.kept++;
+        emit({kind: 'match', uid, action: 'stop', dest: null, no, subject: parsed.msg.subject ?? ''});
         continue;
       }
       if (sameFolder(dest, dir, store.delimiter)) {
         log(`${subj}-> ${lines} -> stays in "${dir}" ` +
           '(destination equals source — later filters skipped)');
         res.kept++;
+        emit({kind: 'self-target', uid, dest, no, subject: parsed.msg.subject ?? ''});
         continue;
       }
       log(`${subj}-> ${lines} -> ${dest}`);
+      emit({kind: 'match', uid, action: 'move', dest, no, subject: parsed.msg.subject ?? ''});
       hits.push({uid, entry, filter, dest});
     }
     catch (e) {
@@ -440,9 +473,11 @@ export async function runAllFilters(store, {
       // sync engine replays as a server MOVE on its next run
       await store.moveMessage(dir, entry, dest, uid, {keepFmd5: true});
       moved++;
+      emit({kind: 'moved', uid, dest});
     }
     catch (e) {
       log(`move ${dir}/${uid} FAILED: ${e?.message || e} — file kept: ${entry.fileName}`, 'warn');
+      emit({kind: 'move-failed', uid, dest, why: e?.message || String(e)});
     }
   }
   res.moved = moved;

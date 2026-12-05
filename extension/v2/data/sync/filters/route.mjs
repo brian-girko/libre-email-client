@@ -135,6 +135,7 @@ export async function routeMessage(raw, {filters, accountId = null} = {}) {
   if (!parsed.ok) {
     return {...none, parsed: false, detail: {reason: parsed.reason}};
   }
+  const subject = String(parsed.msg.subject ?? '');
   for (const filter of Array.isArray(filters) ? filters : []) {
     if (!filter || typeof filter !== 'object' || filter.enabled === false) {
       continue;
@@ -160,12 +161,12 @@ export async function routeMessage(raw, {filters, accountId = null} = {}) {
         filter: {id: filter.id ?? null, description: filter.description ?? ''},
         // the winner's subject, for pull-time narration lines shaped like
         // the filter runner's ("subject" -> Line n of Filter N -> dest)
-        subject: String(parsed.msg.subject ?? ''),
+        subject,
         detail
       };
     }
   }
-  return none;
+  return {...none, subject};
 }
 
 /**

@@ -407,3 +407,47 @@ prompt-view {
     font-size: 16px;
   }
 }
+
+/* ---- filter audit (Filters tab) ------------------------------------------ */
+
+#filter-audit-box #audit-list {
+  margin-top: 10px;
+  max-height: 420px;
+  overflow: auto;
+}
+
+#filter-audit-box .audit-row {
+  font-family: monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  margin: 0 0 2px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  background: rgba(127, 127, 127, 0.08);
+  overflow-wrap: anywhere;
+}
+
+#filter-audit-box .audit-row.audit-run {
+  background: rgba(127, 127, 127, 0.16);
+}
+
+#filter-audit-box .audit-row.audit-bad {
+  background: rgba(217, 48, 37, 0.12);
+}
+
+#filter-audit-box details.audit-log {
+  margin: 6px 0;
+}
+
+#filter-audit-box details.audit-log pre {
+  font-size: 11px;
+  line-height: 1.45;
+  max-height: 240px;
+  overflow: auto;
+  margin: 6px 0 0;
+  padding: 8px;
+  border: 1px solid rgba(127, 127, 127, 0.3);
+  border-radius: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

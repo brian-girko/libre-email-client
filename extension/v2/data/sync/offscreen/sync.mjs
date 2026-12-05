@@ -390,6 +390,19 @@ export function createSync(mail, store, {account = null, log = console.log, onPr
   const routedInbox = new Set();
   // run-level route counters for the end-of-apply summary line
   const routeStats = {moved: 0, kept: 0, unmatched: 0, failed: 0};
+  // the run's filter-routing audit: one entry per INBOX routing decision
+  // this engine made (moved/stop/self-target/no-match/unparseable/
+  // finder-throw/no-filters), collected here and broadcast by the engine
+  // host when the run settles (the persistent filter audit — see
+  // data/sync/audit.mjs). A killed run loses its entries; the sweep
+  // heals the mail and the run-log tail narrates the death.
+  const auditLog = [];
+  const audit = entry => {
+    try {
+      auditLog.push({ts: Date.now(), source: 'landing', ...entry});
+    }
+    catch {}
+  };
   // survey cost counters — one line at the end of the survey narrates what
   // the incremental paths actually spent (flag fetches vs envelope windows)
   const surveyCalls = {flags: 0, windows: 0};
@@ -2479,10 +2492,21 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
      * match) marks the uid routed so the post-sync pass never re-filters
      * it; a null result from the finder itself, a finder throw or a
      * non-INBOX pull is simply absent — those stay INBOX pulls.
+     * Every INBOX decision lands in the audit log too (`mid` rides along
+     * when the caller computed it — the persistent audit keys on it).
      */
     const warnMissingDest = new Set();
-    const routeLanding = async (raw, folder, uid) => {
-      if (!route || String(folder || '').toUpperCase() !== 'INBOX') {
+    const routeLanding = async (raw, folder, uid, mid = null) => {
+      const isInbox = String(folder || '').toUpperCase() === 'INBOX';
+      if (!isInbox) {
+        return null;   // non-INBOX pulls are never routed — no audit noise
+      }
+      if (!route) {
+        // the bare-run marker: this run carries no runnable filter list,
+        // so every landed INBOX message stays unrouted by design — the
+        // sweep heals it on the next filtered run
+        audit({uid, msgid: mid, decision: 'no-filters',
+          why: 'the job carried no runnable filter list'});
         return null;
       }
       let res = null;
@@ -2491,10 +2515,14 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       }
       catch (e) {
         routeStats.failed++;
+        audit({uid, msgid: mid, decision: 'finder-throw',
+          why: e?.message || String(e)});
         emitLog('filter', `routing ${folder}/${uid} FAILED (${e?.message || e}) — the message lands in INBOX`, 'warn');
         return null;
       }
       if (!res) {
+        audit({uid, msgid: mid, decision: 'unrouted',
+          why: 'the route finder returned nothing — the message lands in INBOX'});
         return null;
       }
       if (!res.matched) {
@@ -2503,6 +2531,8 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
           // stays UNROUTED, so the post-sync pass retries it (and logs the
           // warn) instead of silently anchoring the message in INBOX.
           routeStats.failed++;
+          audit({uid, msgid: mid, decision: 'unparseable',
+            why: res.detail?.reason || 'unparseable'});
           emitLog('filter',
             `routing ${folder}/${uid} FAILED (${res.detail?.reason || 'unparseable'}) — the message lands in INBOX`,
             'warn');
@@ -2510,7 +2540,9 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
         }
         routeStats.unmatched++;
         routedInbox.add(Number(uid));    // the walk ran to its end: nothing
-        return null;                     // matches — INBOX is the final place
+        audit({uid, msgid: mid, decision: 'no-match',
+          subject: res.subject ?? null}); // matches — INBOX is the final place
+        return null;
       }
       const subj = res.subject ? `"${truncSubject(res.subject)}" ` : '';
       const nums = (res.detail?.lines ?? []).filter(l => l.hit).map(l => l.n).join(', ');
@@ -2520,6 +2552,8 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       if (res.action === 'stop') {
         routeStats.kept++;
         routedInbox.add(Number(uid));
+        audit({uid, msgid: mid, decision: 'stop',
+          filterNo: res.no ?? null, subject: res.subject ?? null});
         emitLog('filter',
           `${subj}-> ${lines} -> stop filters (message stays in INBOX — later filters skipped)`);
         return null;
@@ -2527,11 +2561,15 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       const dest = normalizeFolderPath(res.folder, store.delimiter);
       if (!dest) {
         // not runnable (no destination): defer to the post-sync pass
+        audit({uid, msgid: mid, decision: 'no-filters',
+          why: 'the winning filter has no destination folder'});
         return null;
       }
       routedInbox.add(Number(uid));
       if (sameFolder(dest, folder, store.delimiter)) {
         routeStats.kept++;
+        audit({uid, msgid: mid, decision: 'self-target', dest,
+          filterNo: res.no ?? null, subject: res.subject ?? null});
         emitLog('filter',
           `${subj}-> ${lines} -> stays in "${folder}" (destination equals source — later filters skipped)`);
         return null;
@@ -2545,6 +2583,8 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
         }
       }
       routeStats.moved++;
+      audit({uid, msgid: mid, decision: 'moved', dest,
+        filterNo: res.no ?? null, subject: res.subject ?? null});
       emitLog('filter', `${subj}-> ${lines} -> ${dest}`);
       return dest;
     };
@@ -2581,7 +2621,7 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
       // is written STRAIGHT into its destination dir with the SOURCE
       // folder's FMD5 (the pending-move marker) — the same end state the
       // old write-into-INBOX-then-rename pass reached, minus the rename
-      const dest = (await routeLanding(raw, op.folder, Number(op.uid))) ?? op.folder;
+      const dest = (await routeLanding(raw, op.folder, Number(op.uid), mid)) ?? op.folder;
       if (tombFor(op.folder, op.uid, mid, {byUid: !op.initial})) {
         return skip();
       }
@@ -3355,7 +3395,7 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
                 // arrivals route like the run's own pulls: the finder picks the
                 // destination while the bytes are in hand (the snapshot keeps
                 // describing the SERVER row — INBOX/uid — either way)
-                const dest = (await routeLanding(raw, F.name, uid)) ?? F.name;
+                const dest = (await routeLanding(raw, F.name, uid, mid)) ?? F.name;
                 if (tombFor(F.name, uid, mid, {byUid: !F.resync})) {
                   summary.skipped++;
                   emitLog('apply',
@@ -3794,6 +3834,9 @@ async function serverRowsFor(f, current, {uidvalidity, uidnext, exists, highestM
     routedInboxUids: () => new Set(routedInbox),
     /** route counters for the run: {moved, kept, unmatched, failed} */
     routeStats: () => ({...routeStats}),
+    /** the run's filter-routing audit entries (a copy) — the engine host
+     *  broadcasts them when the run settles; see data/sync/audit.mjs */
+    auditEntries: () => auditLog.map(e => ({...e})),
     /**
      * Live tombstone feed (the offscreen fs-event watcher): a message
      * deleted locally WHILE this run applies must block its own planned and

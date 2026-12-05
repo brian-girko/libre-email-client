@@ -1774,6 +1774,160 @@ async function loadFiltersPrefs() {
   filters = await getFiltersFrom(await getFiltersArea()).catch(() => []);
 }
 
+// ---- Filter audit: what the background syncs did to new INBOX mail ----
+
+// The persistent trail the service worker keeps (data/sync/audit.mjs):
+// one record per submitted run (what it carried — 0 filters on a
+// non-bare run is the smoking gun behind unfiltered runs) and one per
+// routing decision (moved/stop/no-match/unparseable/run-unfiltered/…),
+// plus the engine log tails of the last runs. Rendered newest-first.
+
+const auditListEl = document.getElementById('audit-list');
+const auditStatusEl = document.getElementById('audit-status');
+const auditRefreshBtn = document.getElementById('audit-refresh');
+const auditCopyBtn = document.getElementById('audit-copy');
+const auditShowLogsEl = document.getElementById('audit-show-logs');
+
+const AUDIT_LABELS = {
+  run: 'run submitted',
+  moved: 'moved',
+  stop: 'kept — stop filter',
+  'self-target': 'kept — destination is the source',
+  'no-match': 'no filter matched',
+  unparseable: 'UNPARSEABLE — not routed',
+  'finder-throw': 'ROUTING FAILED',
+  unrouted: 'unrouted',
+  'no-filters': 'RUN UNFILTERED',
+  'pass-skipped': 'fallback pass skipped',
+  'pass-clean': 'fallback pass: nothing to do',
+  'pass-ran': 'fallback pass ran',
+  'pass-failed': 'fallback pass FAILED',
+  'sweep-init': 'sweep window initialized',
+  'sweep-clean': 'sweep: nothing in the window',
+  'sweep-ran': 'sweep ran',
+  'sweep-deferred': 'sweep deferred — run carried no filters',
+  'sweep-expired': 'sweep window expired — old unfiltered mail left alone',
+  'sweep-failed': 'sweep FAILED',
+  'sweep-skipped': 'sweep skipped',
+  match: 'matched',
+  unreadable: 'unreadable file'
+};
+
+const auditAccountLabel = id =>
+  allAccounts().find(a => a.id === id || a.slug === id)?.label || id || '—';
+
+const auditTime = ts => {
+  const d = new Date(Number(ts) || 0);
+  return Number.isFinite(d.getTime()) && d.getTime() > 0
+    ? d.toLocaleString()
+    : '—';
+};
+
+const shortRid = rid => {
+  const s = String(rid ?? '');
+  return s.length > 18 ? s.slice(0, 15) + '…' : (s || '—');
+};
+
+function auditRowText(r) {
+  const label = AUDIT_LABELS[r?.decision] || r?.decision || 'record';
+  const bits = [auditTime(r?.ts), auditAccountLabel(r?.accountId ?? r?.slug)];
+  if (r?.level === 'run') {
+    bits.push(`${label} · ${r.kind || '?'} · ${r.filterCount || 0} filter(s)` +
+      (r.bare ? ' · BARE (unfiltered by design)' : '') +
+      (r.sweepAt ? ' · sweep watermark attached' : ' · no sweep watermark') +
+      (r.note ? ' — ' + r.note : ''));
+  }
+  else {
+    bits.push(label +
+      (r.dest ? ' → ' + r.dest : '') +
+      (r.subject ? '  "' + r.subject + '"' : '') +
+      (r.uid != null ? '  (uid ' + r.uid + ')' : '') +
+      (r.counted != null ? '  [' + r.counted + ' in window]' : '') +
+      (r.why ? ' — ' + r.why : ''));
+    bits.push('run ' + shortRid(r?.rid) + (r.source ? ' · ' + r.source : ''));
+  }
+  return bits.join(' | ');
+}
+
+function auditRunText(run) {
+  const head = auditTime(run?.ts) + ' | ' +
+    auditAccountLabel(run?.accountId ?? run?.slug) + ' | run ' +
+    shortRid(run?.rid) + ' (' + (run?.kind || '?') + ')';
+  const body = (Array.isArray(run?.lines) ? run.lines : [])
+    .map(l => '[' + auditTime(l?.ts) + '] ' + (l?.type ? '[' + l.type + '] ' : '') +
+      (l?.cls === 'warn' ? '⚠ ' : '') + (l?.content ?? ''))
+    .join('\n');
+  return head + '\n' + (body || '(no log lines)');
+}
+
+async function renderAudit() {
+  auditListEl.textContent = '';
+  let records = [];
+  let runs = [];
+  try {
+    const res = await chrome.storage.local.get({['sync.filterAudit']: [], ['sync.runLogs']: []});
+    records = Array.isArray(res['sync.filterAudit']) ? res['sync.filterAudit'] : [];
+    runs = Array.isArray(res['sync.runLogs']) ? res['sync.runLogs'] : [];
+  }
+  catch (e) {
+    auditStatusEl.textContent = 'audit unreadable: ' + (e?.message || e);
+    return;
+  }
+  auditStatusEl.textContent = records.length
+    ? records.length + ' record(s), newest first'
+    : 'No audit records yet — they appear as syncs run.';
+  // newest first, run headers and message decisions interleaved by time
+  for (const record of [...records].reverse()) {
+    const row = document.createElement('p');
+    row.className = 'audit-row' +
+      (record?.level === 'run' ? ' audit-run' : '') +
+      (/(FAILED|UNFILTERED|UNPARSEABLE|unrouted)/.test(AUDIT_LABELS[record?.decision] || record?.decision || '') ?
+        ' audit-bad' : '');
+    row.textContent = auditRowText(record);
+    auditListEl.append(row);
+  }
+  if (auditShowLogsEl.checked && runs.length) {
+    for (const run of [...runs].reverse()) {
+      const block = document.createElement('details');
+      block.className = 'audit-log';
+      const summary = document.createElement('summary');
+      summary.textContent = 'log tail — ' + auditTime(run?.ts) + ' · ' +
+        auditAccountLabel(run?.accountId ?? run?.slug) + ' · run ' +
+        shortRid(run?.rid);
+      const pre = document.createElement('pre');
+      pre.textContent = auditRunText(run).split('\n').slice(1).join('\n') ||
+        '(no log lines)';
+      block.append(summary, pre);
+      auditListEl.append(block);
+    }
+  }
+}
+
+auditRefreshBtn.addEventListener('click', () => renderAudit());
+auditShowLogsEl.addEventListener('change', () => renderAudit());
+
+auditCopyBtn.addEventListener('click', async () => {
+  try {
+    const res = await chrome.storage.local.get({['sync.filterAudit']: [], ['sync.runLogs']: []});
+    const records = Array.isArray(res['sync.filterAudit']) ? res['sync.filterAudit'] : [];
+    const runs = Array.isArray(res['sync.runLogs']) ? res['sync.runLogs'] : [];
+    const text = [
+      '=== filter audit (newest first) ===',
+      ...[...records].reverse().map(auditRowText),
+      ...(auditShowLogsEl.checked && runs.length ? [
+        '=== run log tails ===',
+        ...[...runs].reverse().map(auditRunText)
+      ] : [])
+    ].join('\n');
+    await navigator.clipboard.writeText(text);
+    auditStatusEl.textContent = 'Copied ' + records.length + ' record(s) to the clipboard';
+  }
+  catch (e) {
+    auditStatusEl.textContent = 'Copy failed: ' + (e?.message || e);
+  }
+});
+
+
 function flashMaster(message = 'Saved', error = false) {
   masterSavedEl.textContent = message;
   masterSavedEl.className = error ? 'error' : '';
@@ -1877,4 +2031,5 @@ clearMasterBtn.addEventListener('click', async () => {
     await select(primary.id);
   }
   renderFilterList();
+  renderAudit();
 })();

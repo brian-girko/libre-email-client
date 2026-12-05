@@ -266,4 +266,63 @@ const BOTH = message({from: 'x@example.com', subject: 'guardme and shipme'});
   assert.equal(byDelivered.filter?.id, 'l2');
 }
 
+// 10. the structured onEvent hook: match/moved/move-failed/unparseable
+//     ride alongside the human log lines (the engine's audit feed)
+{
+  // match + moved for the moving filter, match(action stop) for the guard
+  const store = new MockStore({raws: [GUARDED, FREE]});
+  const events = [];
+  await runAllFilters(store, {
+    dir: 'INBOX', filters: [STOP, MOVE],
+    onEvent: e => events.push(e)
+  });
+  assert.deepEqual(events.map(e => e.kind), ['match', 'match', 'moved']);
+  assert.equal(events[0].action, 'stop');
+  assert.equal(events[0].dest, null);
+  assert.equal(events[0].uid, 1);
+  assert.equal(events[1].action, 'move');
+  assert.equal(events[1].dest, 'Zoo');
+  assert.equal(events[1].uid, 2);
+}
+
+{
+  // a move failure surfaces as move-failed with the reason
+  const store = new MockStore({raws: [FREE]});
+  store.moveMessage = async () => {
+    throw new Error('disk full');
+  };
+  const events = [];
+  await runAllFilters(store, {
+    dir: 'INBOX', filters: [MOVE], onEvent: e => events.push(e)
+  });
+  assert.deepEqual(events.map(e => e.kind), ['match', 'move-failed']);
+  assert.equal(events[1].why, 'disk full');
+}
+
+{
+  // an unparseable candidate emits unparseable and moves nothing
+  const broken = new TextEncoder().encode(
+    ('Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n').repeat(300));
+  const store = new MockStore({raws: [broken, FREE]});
+  const events = [];
+  const res = await runAllFilters(store, {
+    dir: 'INBOX', filters: [MOVE], onEvent: e => events.push(e)
+  });
+  assert.equal(res.moved, 1);
+  assert.ok(events.some(e => e.kind === 'unparseable' && e.uid === 1),
+    'the unparseable candidate is reported');
+  assert.ok(events.some(e => e.kind === 'moved' && e.uid === 2));
+}
+
+{
+  // runFilter (single-filter runs) emits the same shapes
+  const store = new MockStore({raws: [FREE]});
+  const events = [];
+  await runFilter(store, {
+    dir: 'INBOX', filter: MOVE, filterNo: 1, onEvent: e => events.push(e)
+  });
+  assert.deepEqual(events.map(e => e.kind), ['match', 'moved']);
+  assert.equal(events[0].filterNo, 1);
+}
+
 console.log('run.test.mjs: all filter stop-action tests passed');

@@ -882,6 +882,53 @@ matches, renames nothing), "use all filters" walks and the post-sync
 pass; the executor treats a missing folder as fine exactly when the
 action is `stop`.
 
+**The self-healing INBOX sweep.** Every automatic path above evaluates a
+new message exactly once — the run that pulled it, with whatever filter
+list that job carried — so a run that stranded mail (the sync panel's
+bare submissions, a failed filter-list read, a run killed between landing
+and the fallback pass) left matching mail in INBOX forever: no later run
+re-examined it, because it was no longer a "new pull". The sweep closes
+that hole structurally (`filters/sweep.mjs`, driven by `runSweep` in
+offscreen.mjs after every non-dry, non-discard run): it re-filters every
+INBOX message whose LOCAL FILE landed since the account's sweep
+watermark — the file's mtime, not the message's Date header — regardless
+of which run landed it or what that run carried. The watermark rides the
+job (`sweepAt`, read by the worker and the scheduler from
+`filter.sweepAt.<id>`), adopts along the queue's fold/drop paths next to
+filter parity, and its semantics are:
+
+- **0 (no watermark yet)** — the run INITIALIZES the window and sweeps
+  nothing: an upgrade never mass-moves old INBOX mail.
+- **no runnable filters on the job** — the candidates stay in the window
+  (`sweep-deferred`), and the next filtered run re-evaluates them: the
+  healing path. The watermark never advances past unfiltered mail — with
+  one cap: a window older than seven days expires WITHOUT filtering
+  (`sweep-expired`), so an account with no filters at all can never hand
+  the first filter it ever gets a months-old mass-move.
+- **swept** — the watermark advances to the sweep's start time and the
+  engine reports it in a `sync-sweep` broadcast the worker stamps; the
+  window stays small, and each message is re-evaluated only while it is
+  inside it.
+
+The sweep excludes the uids the run's landing-time router already decided
+(a no-match anchor is not re-decided seconds later) and skips filters
+whose destination joined the ignore list, exactly like the fallback pass.
+
+**The filter audit (`filter.sweepAt`'s sibling, data/sync/audit.mjs).**
+The engine document's log died with the document, so a run with no open
+panel left no trace behind. Now every session ends with two broadcasts
+the service worker persists into `chrome.storage.local` ring buffers:
+`sync-route-audit` (one record per routing decision — moved/stop/
+self-target/no-match/unparseable/finder-throw, plus the `no-filters`
+marker that names an unfiltered run, plus the fallback pass's and the
+sweep's summaries) and `sync-run-log` (the run's last log lines, last 5
+runs kept). The submitters record what each job actually carried at
+submission time — 0 filters on a non-bare request is the smoking gun,
+and a failed filter-list load is named as such. The options page's
+Filters tab renders the trail (newest first, ~500 records) with a
+copy-to-clipboard button, so "filters were not applied sometimes" comes
+with the run, the reason and the message every time it happens.
+
 **Purge gate:** a message that is in the snapshot but gone from the
 Maildir with *no* foreign-FMD5 file anywhere in the handle (the user took
 the file outside the granted directory) classifies as `deleteServer` — a

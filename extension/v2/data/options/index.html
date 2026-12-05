@@ -400,6 +400,20 @@ from:news@example.com'></text-viewer>
           </div>
         </form>
       </fieldset>
+
+      <fieldset id="filter-audit-box">
+        <legend>Filter audit</legend>
+        <p class="hint">Every INBOX message a sync received is recorded here with the decision the filters made — or why none was possible ("this run ran unfiltered", a failed filter-list load, a parse failure). The list keeps the most recent 500 records; a run's log tail keeps the last 5 runs. Use it when a message stays in INBOX and you want to know which run received it and what happened to it.</p>
+        <div class="row">
+          <button type="button" id="audit-refresh">Refresh</button>
+          <button type="button" id="audit-copy">Copy to clipboard</button>
+          <label class="check">
+            <input type="checkbox" id="audit-show-logs" checked> Include run logs
+          </label>
+        </div>
+        <p class="hint" id="audit-status"></p>
+        <div id="audit-list"></div>
+      </fieldset>
     </section>
     </div>
 

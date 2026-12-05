@@ -35,6 +35,7 @@ import {markSynced, clearSynced, loadGatePrefs} from '/data/sync/client/accounts
 import {delimiterFor} from '/data/sync/client/delimiter.mjs';
 import {loadIgnores} from '/data/sync/ignore.mjs';
 import {loadFilters} from '/data/sync/filters/route.mjs';
+import {recordRun, recordEntries, recordRunLog, sweepWatermark} from '/data/sync/audit.mjs';
 import {dlog} from '/core/debug-log.mjs';
 // side-effect imports: /dirty.mjs registers its own runtime listener — the
 // resync bookkeeping (dirs that need a server sync) lives there, not in
@@ -248,21 +249,29 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
     // The account's folder ignore list (sync.ignore.<id>) rides along too:
     // ignored folders are never synced, their local mirror copies stay.
     case 'sync-request': {
+      // the filter load now reports WHAT happened (a real list, an empty
+      // store, or a load failure) so the run header can tell them apart —
+      // a failed load used to be indistinguishable from "no filters
+      // stored", and both ran the job unfiltered
       const withFilters = msg?.bare === true
-        ? Promise.resolve(null)
+        ? Promise.resolve({list: null, failed: false, bare: true})
         : loadFilters()
             // one silent retry, then a visible warn: a transient storage
             // hiccup must not silently strip the filters off this run —
             // an unfiltered run lands matching mail in INBOX with no
             // fallback pass to catch it
             .catch(() => loadFilters())
-            .then(list =>
-              (Array.isArray(list) && list.length) ? list : null)
-            .catch(e => {
-              console.warn('[sync] loading the filter list FAILED — this run runs unfiltered:',
-                e?.message || e);
-              return null;
-            });
+            .then(list => ({
+              list: (Array.isArray(list) && list.length) ? list : null,
+              failed: false,
+              bare: false
+            }))
+            .catch(e => ({
+              list: null,
+              failed: true,
+              bare: false,
+              error: e?.message || String(e)
+            }));
       // the offscreen has no chrome.storage: the account's stored
       // hierarchy delimiter rides the job too (fresh MaildirStore default
       // is '/', so a run that dies before its survey completes would
@@ -275,6 +284,11 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
             e?.message || e);
           return [];
         });
+      // the account's sweep watermark rides along like the filters do:
+      // the engine re-filters every INBOX message that landed since it —
+      // the self-healing pass under unfiltered/stranded runs
+      const withSweep = sweepWatermark(msg?.account?.id ?? msg?.account?.slug ?? null)
+        .catch(() => 0);
       // a Stop teardown caught in flight: the forward waits it out — the
       // dying document must not accept a job (its acceptance broadcast
       // clears dirty marks the killed job never restores), and ensure()
@@ -286,18 +300,43 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
         : ensure('sync'))
         .then(() => Promise.all([
           withFilters, withDelimiter, loadGatePrefs().catch(() => null),
-          withIgnores
+          withIgnores, withSweep
         ]))
-        .then(([filters, delimiter, prefs, ignores]) => chrome.runtime.sendMessage({
-          ...msg,
-          type: 'sync-job',
-          account: msg.account && typeof msg.account === 'object'
-            ? {...msg.account, ...(delimiter ? {delimiter} : {})}
-            : msg.account,
-          ...(filters ? {filters} : {}),
-          ...(prefs ? {prefs} : {}),
-          ...(ignores?.length ? {ignores} : {})
-        }))
+        .then(([filters, delimiter, prefs, ignores, sweepAt]) => {
+          // the run header lands in the persistent audit BEFORE the job
+          // is forwarded: what this submission actually carried (0
+          // filters on a non-bare request = the smoking gun behind
+          // "filters are not applied sometimes")
+          recordRun({
+            rid: msg?.rid ?? null,
+            accountId: msg?.account?.id ?? null,
+            slug: msg?.account?.slug ?? null,
+            kind: msg?.kind ?? null,
+            filterCount: filters?.list?.length ?? 0,
+            bare: filters?.bare === true,
+            sweepAt,
+            source: 'worker-forward',
+            ...(filters?.failed
+              ? {note: 'filter list FAILED to load — this run runs unfiltered: ' +
+                  (filters.error || 'unknown storage error')}
+              : {})
+          }).catch(() => {});
+          if (filters?.failed) {
+            console.warn('[sync] loading the filter list FAILED — this run runs unfiltered:',
+              filters.error);
+          }
+          return chrome.runtime.sendMessage({
+            ...msg,
+            type: 'sync-job',
+            account: msg.account && typeof msg.account === 'object'
+              ? {...msg.account, ...(delimiter ? {delimiter} : {})}
+              : msg.account,
+            ...(filters?.list ? {filters: filters.list} : {}),
+            ...(sweepAt ? {sweepAt} : {}),
+            ...(prefs ? {prefs} : {}),
+            ...(ignores?.length ? {ignores} : {})
+          });
+        })
         .then(res => respond(res ?? {ok: false, error: 'engine did not answer'}))
         .catch(e => respond({ok: false, error: e?.message || String(e)}));
       return true;
@@ -437,6 +476,28 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
       }
       return false;
     }
+    // the engine's INBOX sweep advanced (or initialized) the account's
+    // filter watermark: stamp it so the next job sweeps exactly the mail
+    // landed since. Fire-and-forget, like the delimiter stamp above.
+    case 'sync-sweep': {
+      const id = msg.accountId;
+      const wm = Number(msg.sweepAt);
+      if (typeof id === 'string' && id && Number.isFinite(wm) && wm > 0) {
+        chrome.storage.local.set({['filter.sweepAt.' + id]: wm})
+          .catch(e => console.log('[sync] sweep stamp failed: ' + (e?.message || e)));
+      }
+      return false;
+    }
+    // the engine's filter-routing audit (per-message decisions of one
+    // run) and its log tail: both ride into chrome.storage.local ring
+    // buffers the options page's Filters tab renders — the persistent
+    // record a closed engine document leaves behind (data/sync/audit.mjs)
+    case 'sync-route-audit':
+      recordEntries(msg).catch(() => {});
+      return false;
+    case 'sync-run-log':
+      recordRunLog(msg).catch(() => {});
+      return false;
     default:
       return false;          // sync-ui-init / sync-confirm / sync-log / sync-close → offscreen + pages
   }

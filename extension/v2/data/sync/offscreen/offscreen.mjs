@@ -122,6 +122,7 @@ import {tombstonesFromFsEvent} from '../watcher.mjs';
 import {createSync} from './sync.mjs';
 import {runAllFilters} from '../filters/run.mjs';
 import {routeMessage} from '../filters/route.mjs';
+import {findInboxDir, runInboxSweep} from '../filters/sweep.mjs';
 
 /** the job-carried ignore list, normalized (the engine has no chrome.storage:
  *  the worker and the scheduler attach the stored sync.ignore.<id> list) */
@@ -676,6 +677,23 @@ function adoptFilters(target, incoming) {
   return true;
 }
 
+/** The sweep watermark rides the same fold/drop paths: a surviving job
+ *  without one (0 = "initialize, sweep nothing") adopts the absorbed
+ *  request's watermark — without this, a bare survivor would silently
+ *  reset the healing window for the run it absorbed into. Older beats
+ *  nothing: the wider window only re-evaluates a few more messages. */
+function adoptSweep(target, incoming) {
+  if (!target || Number(target.sweepAt) > 0) {
+    return false;
+  }
+  const sweepAt = Number(incoming?.sweepAt) || 0;
+  if (!sweepAt) {
+    return false;
+  }
+  target.sweepAt = sweepAt;
+  return true;
+}
+
 /**
  * Queue hygiene before a fresh job joins (never touches the RUNNING job):
  * - a folder-based request is dropped when a full run of the same
@@ -724,6 +742,9 @@ function mergeQueue(msg) {
     // or drop it against a QUEUED full run (one that has not surveyed
     // yet) — the lines below narrate the final disposition.
     if (FULL_KINDS.has(activeJob?.kind) && sameAcc(activeJob)) {
+      // the sweep watermark rides along either way (a bare in-flight run
+      // must not reset the healing window it absorbed a request into)
+      adoptSweep(activeJob, msg);
       if (adoptFilters(activeJob, msg)) {
         engineLog('queue',
           `${describeJob(msg)} follows the in-flight full ${family === 'dry' ? 'dry' : 'sync'} run for this account (its filter list adopted)`);
@@ -738,6 +759,7 @@ function mergeQueue(msg) {
       // the covering full job must not run bare when the dropped request
       // carried a filter list
       adoptFilters(queue[fullIdx], msg);
+      adoptSweep(queue[fullIdx], msg);
       engineLog('queue',
         `${describeJob(msg)} dropped — covered by the queued ${describeJob(queue[fullIdx])}`);
       return 'dropped';
@@ -757,8 +779,9 @@ function mergeQueue(msg) {
       target.dirs = merged;
       // the earlier job keeps its rid — but a bare target (an interface
       // submission) must not swallow a filter-carrying request: adopt the
-      // incoming list when the target has none
+      // incoming list when the target has none (and its watermark too)
       adoptFilters(target, msg);
+      adoptSweep(target, msg);
       engineLog('queue',
         `${describeJob(msg)} merged into the queued ${describeJob(target)}`);
       return 'merged';
@@ -778,6 +801,7 @@ function mergeQueue(msg) {
       // pass reads job.filters when the run settles — attaching now still
       // filters its landed pulls (a bare interface run must not swallow a
       // filter-carrying request whole)
+      adoptSweep(activeJob, msg);
       if (adoptFilters(activeJob, msg)) {
         engineLog('queue',
           `${describeJob(msg)} follows the identical full run in flight (its filter list adopted)`);
@@ -794,6 +818,7 @@ function mergeQueue(msg) {
       // the adoption lands BEFORE the run starts, so its pull-time route
       // finder routes the new INBOX pulls on the spot
       adoptFilters(queue[dupIdx], msg);
+      adoptSweep(queue[dupIdx], msg);
       engineLog('queue',
         `${describeJob(msg)} dropped — already queued (${describeJob(queue[dupIdx])})`);
       return 'dropped';
@@ -806,6 +831,9 @@ function mergeQueue(msg) {
       const withFilters = folded.find(j => hasFilters(j));
       if (withFilters) {
         msg.filters = withFilters.filters.slice();
+        // the folded job's sweep watermark rides along the same way: a
+        // bare incoming full must not reset the window the dir job carried
+        adoptSweep(msg, withFilters);
       }
     }
     for (const job of folded) {
@@ -833,6 +861,9 @@ function enqueueJob(msg) {
     // the mail client's syncs carry the stored filter list for the
     // post-sync pass over the NEW INBOX messages (runPostSyncFilters)
     filters: Array.isArray(msg.filters) ? msg.filters.slice() : null,
+    // the account's sweep watermark (the self-healing INBOX sweep re-
+    // filters everything landed since it — 0 initializes the window)
+    sweepAt: Number(msg.sweepAt) || 0,
     // the stored gate preferences (sync-ui.purge / sync-ui.drop): only a
     // saved yes/no counts, null = ask (the DECISIONS default stands in)
     prefs: gatePrefsOf(msg),
@@ -1018,8 +1049,15 @@ function pullRouteOf(job, account) {
  * here, and a healthy run's pass is a no-op narration line.
  * A pass failure logs a warn and never fails the sync itself.
  */
-async function runPostSyncFilters(job, store, account, uids, {dirty = false, routed = null} = {}) {
+async function runPostSyncFilters(job, store, account, uids, {dirty = false,
+  routed = null, auditPush = null} = {}) {
   const stored = Array.isArray(job.filters) ? job.filters : [];
+  const note4 = (decision, extra = {}) => {
+    try {
+      auditPush?.({decision, source: 'pass', ...extra});
+    }
+    catch {}
+  };
   // a move filter whose destination joined the ignore list is skipped: the
   // pull-time router already treats such matches as no-match, so this pass
   // must not write into the ignored folder either (its local mirror is the
@@ -1035,6 +1073,7 @@ async function runPostSyncFilters(job, store, account, uids, {dirty = false, rou
   const dirScopedInbox = job.kind === 'sync-dir' &&
     String(job.dir || '').toUpperCase() === 'INBOX';
   if (job.kind !== 'sync' && !dirScopedInbox) {
+    note4('pass-skipped', {why: 'non-INBOX dir run'});
     return;
   }
   if (filters.length && ignores.length) {
@@ -1050,6 +1089,8 @@ async function runPostSyncFilters(job, store, account, uids, {dirty = false, rou
     }
   }
   if (!filters.length || !(uids instanceof Set)) {
+    note4('pass-skipped', {
+      why: filters.length ? 'no landed INBOX uids reported' : 'no runnable filters carried'});
     return;
   }
   const all = [...uids].map(Number).filter(Number.isFinite);
@@ -1065,11 +1106,13 @@ async function runPostSyncFilters(job, store, account, uids, {dirty = false, rou
           `no unrouted INBOX messages — filter pass skipped ` +
           `(${routedCount} routed at pull time)`, 'hint');
       }
+      note4('pass-clean', {counted: routedCount});
       return;
     }
     if (!dirty) {
       engineLog('filter', 'no new INBOX messages — filter pass skipped', 'hint');
     }
+    note4('pass-clean', {counted: 0});
     return;
   }
   const note = (content, cls = '') => engineLog('filter', content, cls);
@@ -1082,9 +1125,13 @@ async function runPostSyncFilters(job, store, account, uids, {dirty = false, rou
     `— filters · ${account.name || account.id} · INBOX — ` +
     `${newUids.length} new message(s)` +
     (routedCount ? ` (${routedCount} already routed at pull time)` : ''), 'system');
+  // the pass targets the INBOX dir as the MIRROR spells it (the server's
+  // own name — 'INBOX' on most servers, 'Inbox' on some); the fallback
+  // keeps the old spelling when the mirror cannot be listed
+  const inboxDir = store ? await findInboxDir(store).catch(() => null) : null;
   try {
     const res = await runAllFilters(store, {
-      dir: 'INBOX',
+      dir: inboxDir || 'INBOX',
       filters,
       accountId: account.id,
       onlyUids: new Set(newUids),
@@ -1093,7 +1140,9 @@ async function runPostSyncFilters(job, store, account, uids, {dirty = false, rou
         const i = stored.findIndex(g => g && g.id === f.id);
         return i >= 0 ? i + 1 : null;
       },
-      log: note
+      log: note,
+      onEvent: e => note4(e?.kind === 'match' ? 'match' : e?.kind,
+        {...e, subject: e?.subject ?? null})
     });
     const secs = Math.max(1, Math.round((Date.now() - t0) / 1000));
     engineLog('filter',
@@ -1101,10 +1150,178 @@ async function runPostSyncFilters(job, store, account, uids, {dirty = false, rou
       `${res.matched} matched` +
       (res.kept ? ` (${res.kept} kept in place)` : '') +
       `, ${res.moved} moved (${secs}s)`, 'system');
+    note4('pass-ran', {counted: newUids.length, matched: res.matched,
+      moved: res.moved, kept: res.kept});
   }
   catch (e) {
     engineLog('warn', 'filter pass FAILED: ' + (e?.stack || e), 'warn');
+    note4('pass-failed', {why: e?.message || String(e)});
   }
+}
+
+// the deferred window's cap: seven days of unfiltered mail is the most
+// the healing path will hold onto
+const SWEEP_MAX_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * The self-healing INBOX sweep (filters/sweep.mjs): after every non-dry
+ * run, re-filter every INBOX message that LANDED since the account's
+ * sweep watermark — regardless of which run landed it or what that run
+ * carried. This is the safety net under every stranding hole: a bare
+ * sync-panel run, a failed filter-list load, a run killed between
+ * landing and the fallback pass — their mail is swept by the NEXT
+ * filtered run of the account, one cadence later at worst.
+ *
+ * Watermark handling (the value rides the job as `sweepAt`, stamped by
+ * the worker from its 'sync-sweep' broadcasts):
+ *   0 (no watermark yet) — initialize the window on this run, sweep
+ *     nothing: an upgrade must never mass-move old INBOX mail.
+ *   deferred (no runnable filters on THIS job) — candidates stay in the
+ *     window; the watermark does not advance past unfiltered mail —
+ *     unless the window is older than SWEEP_MAX_WINDOW_MS, which it may
+ *     never outlive (an account with no filters would otherwise hand the
+ *     first filter it ever gets a months-old mass-move).
+ *   swept — the watermark advances to the sweep's start time; anything
+ *     landing after is routed by its own run's landing-time router.
+ *
+ * Excluded from the sweep: the uids THIS run's landing-time router
+ * already decided (a no-match anchor must not be re-decided seconds
+ * later by the same run's sweep). Everything else in the window is fair
+ * game — including the messages the fallback pass just evaluated to
+ * no-match, which the sweep re-evaluates harmlessly (they don't move).
+ */
+async function runSweep(job, store, account, excludeUids, auditPush) {
+  if (!store || !account?.id ||
+      job.kind === 'discard' || String(job.kind || '').startsWith('dry')) {
+    return;
+  }
+  const note4 = (decision, extra = {}) => {
+    try {
+      auditPush?.({decision, source: 'sweep', ...extra});
+    }
+    catch {}
+  };
+  const watermark = Number(job.sweepAt) || 0;
+  const t0 = Date.now();
+  if (!watermark) {
+    // first run under the sweep: open the window from now — old INBOX
+    // mail predating the feature stays where it is
+    broadcast({
+      type: 'sync-sweep',
+      accountId: account.id,
+      slug: account.slug ?? null,
+      sweepAt: t0,
+      counted: 0,
+      moved: 0,
+      initialized: true
+    });
+    engineLog('filter',
+      'INBOX sweep window initialized — mail landing from now on is re-filtered by the next run even when a run carried no filters', 'hint');
+    note4('sweep-init', {});
+    return;
+  }
+  // the runnable filter list, minus destinations on the ignore list (the
+  // same guard the fallback pass applies — an ignored destination would
+  // land swept mail in a folder the engine never surveys again)
+  const ignores = ignoresOf(job);
+  const delim = typeof account.delimiter === 'string' && account.delimiter
+    ? account.delimiter : '/';
+  const filters = (Array.isArray(job.filters) ? job.filters : [])
+    .filter(f => f && f.enabled !== false && typeof f.query === 'string' &&
+      (f.action === 'stop' || f.folder));
+  const skippable = filters.filter(f => f.action !== 'stop' && f.folder &&
+    isIgnoredFolder(normalizeFolderPath(f.folder, delim), ignores, delim));
+  const runnable = skippable.length
+    ? filters.filter(f => !skippable.includes(f))
+    : filters;
+  let res = null;
+  try {
+    res = await runInboxSweep(store, {
+      filters: runnable,
+      accountId: account.id,
+      sinceMs: watermark,
+      excludeUids: excludeUids instanceof Set ? excludeUids : null,
+      filterNoOf: f => {
+        const i = (Array.isArray(job.filters) ? job.filters : [])
+          .findIndex(g => g && g.id === f.id);
+        return i >= 0 ? i + 1 : null;
+      },
+      log: (content, cls = '') => engineLog('filter', content, cls),
+      onEvent: e => note4(e?.kind === 'match' ? 'match' : e?.kind,
+        {...e, subject: e?.subject ?? null})
+    });
+  }
+  catch (e) {
+    engineLog('warn', 'INBOX sweep FAILED: ' + (e?.stack || e), 'warn');
+    note4('sweep-failed', {why: e?.message || String(e)});
+    return;   // the watermark holds: the window re-covers the mail
+  }
+  if (res.dir == null) {
+    note4('sweep-skipped', {why: 'no INBOX dir in the mirror'});
+    return;
+  }
+  if (!res.counted) {
+    // nothing inside the window: advance it — each sweep keeps the next
+    // one small
+    broadcast({
+      type: 'sync-sweep',
+      accountId: account.id,
+      slug: account.slug ?? null,
+      sweepAt: t0,
+      counted: 0,
+      moved: 0
+    });
+    note4('sweep-clean', {});
+    return;
+  }
+  if (res.deferred) {
+    // this run carried no runnable filters (a bare sync-panel job, a
+    // failed filter-list load): the candidates stay in the window and
+    // the next FILTERED run sweeps them — the healing path. But a window
+    // that keeps deferring forever (an account with no filters at all)
+    // would one day mass-move everything since its last filtered run the
+    // moment the user adds a filter, so the window is capped: past the
+    // cap it advances WITHOUT filtering — that mail predates any filter
+    // the user cared about, and the manual filter run remains the tool
+    // for placing it deliberately.
+    if (t0 - watermark > SWEEP_MAX_WINDOW_MS) {
+      engineLog('filter',
+        `INBOX sweep: ${res.counted} message(s) sat unfiltered for over ` +
+        `${Math.round(SWEEP_MAX_WINDOW_MS / 86400000)} days — the window ` +
+        'advances without filtering them (run filters on INBOX manually to place them)',
+        'hint');
+      broadcast({
+        type: 'sync-sweep',
+        accountId: account.id,
+        slug: account.slug ?? null,
+        sweepAt: t0,
+        counted: res.counted,
+        moved: 0,
+        expired: true
+      });
+      note4('sweep-expired', {counted: res.counted, since: watermark});
+      return;
+    }
+    engineLog('filter',
+      `INBOX sweep: ${res.counted} message(s) landed since the last sweep — ` +
+      'this run carries no filters; the next filtered run will filter them',
+      'hint');
+    note4('sweep-deferred', {counted: res.counted});
+    return;
+  }
+  engineLog('filter',
+    `INBOX sweep: ${res.counted} message(s) since the last sweep — ` +
+    `${res.matched} matched, ${res.moved} moved`, 'system');
+  broadcast({
+    type: 'sync-sweep',
+    accountId: account.id,
+    slug: account.slug ?? null,
+    sweepAt: t0,
+    counted: res.counted,
+    moved: res.moved
+  });
+  note4('sweep-ran', {counted: res.counted, matched: res.matched,
+    moved: res.moved, since: watermark});
 }
 
 /**
@@ -1250,6 +1467,21 @@ async function withSession(job) {
   // "received messages are filtered, error or not"
   let engine = null;
   let account = null;
+  // the filter-routing audit of THIS job: the engines' landing-time
+  // decisions plus the fallback pass's and the sweep's rows, broadcast as
+  // one 'sync-route-audit' when the session ends (the persistent filter
+  // audit — data/sync/audit.mjs). Hoisted so a dying run still reports.
+  const auditEntries = [];
+  const auditPush = entry => {
+    try {
+      auditEntries.push({ts: Date.now(), ...(entry && typeof entry === 'object' ? entry : {})});
+    }
+    catch {}
+  };
+  // every routed uid across the session's engines (the sync-dirs loop
+  // builds one engine per dir): the sweep never re-decides a message
+  // whose routing this run already settled
+  const routedAll = new Set();
   // the watcher's delivery binding for THIS session (hoisted: the finally
   // releases it on every exit path)
   let watchSession = null;
@@ -1404,6 +1636,15 @@ async function withSession(job) {
           });
           liveEngines.add(engine);
           const {plan, summary} = await engine.run({dry});
+          // collect this dir engine's routing audit + routed anchors for
+          // the session-level audit broadcast and the sweep's exclusions
+          try {
+            auditEntries.push(...engine.auditEntries());
+            for (const u of engine.routedInboxUids()) {
+              routedAll.add(u);
+            }
+          }
+          catch {}
           reportDelimiter(account, summary);
           engineLog('summary', summary);
           if (dry) {
@@ -1429,7 +1670,7 @@ async function withSession(job) {
             await runPostSyncFilters({...job, kind: 'sync-dir', dir},
               store, account, engine.landedInboxUids(),
               {dirty: !(summary.finishedAt && !summary.failed),
-                routed: engine.routedInboxUids()});
+                routed: engine.routedInboxUids(), auditPush});
           }
         }
         catch (e) {
@@ -1441,9 +1682,14 @@ async function withSession(job) {
           // match the filters anyway. Best-effort here: the pass can
           // never re-fail this catch.
           try {
+            auditEntries.push(...(engine?.auditEntries?.() ?? []));
+          }
+          catch {}
+          try {
             await runPostSyncFilters({...job, kind: 'sync-dir', dir},
               store, account, engine?.landedInboxUids?.() ?? null,
-              {dirty: true, routed: engine?.routedInboxUids?.() ?? null});
+              {dirty: true, routed: engine?.routedInboxUids?.() ?? null,
+                auditPush});
           }
           catch (e2) {
             engineLog('warn',
@@ -1510,6 +1756,15 @@ async function withSession(job) {
       liveEngines.add(engine);
       const dry = job.kind.startsWith('dry');
       const {plan, summary} = await engine.run({dry});
+      // this engine's routing audit + routed anchors: the session-level
+      // audit broadcast and the sweep's exclusions draw from both
+      try {
+        auditEntries.push(...engine.auditEntries());
+        for (const u of engine.routedInboxUids()) {
+          routedAll.add(u);
+        }
+      }
+      catch {}
       reportDelimiter(account, summary);   // dry runs survey too — always fresh
       engineLog('summary', summary);
       if (dry) {
@@ -1539,7 +1794,7 @@ async function withSession(job) {
         await runPostSyncFilters(job, store, account,
           engine.landedInboxUids(),
           {dirty: !(summary.finishedAt && !summary.failed),
-            routed: engine.routedInboxUids()});
+            routed: engine.routedInboxUids(), auditPush});
         if (!(summary.finishedAt && !summary.failed)) {
           // the run failed: the dir's acceptance clear is undone — it
           // resyncs on the dirty cadence (a full 'sync' job re-marks
@@ -1551,6 +1806,11 @@ async function withSession(job) {
         }
       }
     }
+    // the self-healing sweep (non-dry, non-discard runs with a store):
+    // re-filters every INBOX message that landed since the account's
+    // sweep watermark — the safety net under every run that stranded
+    // mail (bare jobs, a failed filter load, a killed run)
+    await runSweep(job, store, account, routedAll, auditPush);
     // the state the store is left in decides the next resync: whatever
     // dirs still hold pending moves are reported dirty now (dry runs
     // include the survey's honest view, discard wipes the whole account)
@@ -1580,9 +1840,15 @@ async function withSession(job) {
     // scheduler re-arms the resync alarm. Nothing here may fail the
     // settle: both steps are guarded.
     try {
+      auditEntries.push(...(engine?.auditEntries?.() ?? []));
       await runPostSyncFilters(job, store, account,
         engine?.landedInboxUids?.() ?? null,
-        {dirty: true, routed: engine?.routedInboxUids?.() ?? null});
+        {dirty: true, routed: engine?.routedInboxUids?.() ?? null, auditPush});
+      // the sweep rides the failure path too: whatever landed before the
+      // death is swept exactly like a clean run's (a run with no store —
+      // the gate or the bridge died first — sweeps nothing and leaves
+      // the window untouched, so the next filtered run re-covers it)
+      await runSweep(job, store, account, routedAll, auditPush);
       if (store && job.kind !== 'discard') {
         await reportPendingMoves(store, account, job);
       }
@@ -1598,6 +1864,36 @@ async function withSession(job) {
     return {started: true, reason: 'failed'};
   }
   finally {
+    // the persistent filter audit + the run's log tail: the engine
+    // document dies with its in-memory log, so the tail rides out here —
+    // a run with no open panel is still reconstructable (see
+    // data/sync/audit.mjs). Both are fire-and-forget: a delivery
+    // failure must never disturb the teardown.
+    try {
+      if (auditEntries.length) {
+        chrome.runtime.sendMessage({
+          type: 'sync-route-audit',
+          rid: job?.rid ?? null,
+          accountId: job?.account?.id ?? null,
+          slug: job?.account?.slug ?? null,
+          kind: job?.kind ?? null,
+          entries: auditEntries.slice(-200)
+        }).catch(() => {});
+      }
+    }
+    catch {}
+    try {
+      chrome.runtime.sendMessage({
+        type: 'sync-run-log',
+        rid: job?.rid ?? null,
+        accountId: job?.account?.id ?? null,
+        slug: job?.account?.slug ?? null,
+        kind: job?.kind ?? null,
+        lines: logs.slice(-120).map(l => ({ts: l?.ts, type: l?.type,
+          cls: l?.cls, content: l?.content}))
+      }).catch(() => {});
+    }
+    catch {}
     if (mail) {
       try {
         await mail.close();
@@ -1880,6 +2176,8 @@ export const _test = {
   endWatchSession,
   /** run one job's session directly (the drain loop's own call) */
   withSession,
+  /** the self-healing INBOX sweep driver (watermark semantics live here) */
+  runSweep,
   /** test-only: replace the handle re-check (null restores the real one) */
   setGateOverride(fn) {
     gateOverride = fn;

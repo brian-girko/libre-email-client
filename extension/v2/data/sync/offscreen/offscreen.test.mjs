@@ -76,6 +76,14 @@ const ACC = {id: 'a1', slug: 'accA', host: 'imap.test', port: 993, user: 'u'};
     'queued');
   assert.deepEqual(full.filters, filters,
     'the in-flight bare full run adopted the request\'s filter list');
+  // the sweep watermark adopts the same way: a bare survivor must not
+  // reset the healing window the absorbed request carried
+  assert.equal(
+    _test.mergeQueue({kind: 'sync-dir', dir: 'Sent', account: ACC,
+      filters: null, sweepAt: 12345}),
+    'queued');
+  assert.equal(full.sweepAt, 12345,
+    'the in-flight bare full run adopted the request\'s sweep watermark');
   ok('dir requests queue behind an in-flight full run (filter parity kept)');
 }
 
@@ -300,6 +308,118 @@ const ACC = {id: 'a1', slug: 'accA', host: 'imap.test', port: 993, user: 'u'};
   }
 
   ok('a no-bridge abort re-marks a scoped job\'s dirs (full jobs stay no-ops)');
+}
+
+// ---- 5. the persistent filter audit rides every session --------------------
+//
+// The engine document's log used to die with the document — a run that
+// misrouted (or never routed) new INBOX mail left no trace. Now every
+// session ends with a 'sync-run-log' broadcast (the tail the options
+// page renders), and the sweep driver owns the watermark semantics:
+// initialize on 0, advance only after a filtered sweep, hold it open
+// for a bare run's landed mail.
+
+// a minimal mirror for runSweep: INBOX with one fresh and one old file
+function sweepStore(mtimes) {
+  const raw = new TextEncoder().encode(
+    'From: a@example.com\r\nTo: me@example.com\r\nSubject: shipme\r\n' +
+    'Message-Id: <s1@test>\r\n\r\nbody\r\n');
+  const files = new Map([[1, {uid: 1, path: 'INBOX/1', fileName: '1', flags: []}]]);
+  const moves = [];
+  return {
+    delimiter: '/',
+    listFolders: async () => ['INBOX'],
+    listLocal: async dir => dir === 'INBOX' ? {entries: new Map(files)} : null,
+    readFile: async () => raw,
+    moveMessage: async (dir, entry, dest, uid) => {
+      moves.push({dir, dest, uid});
+      files.delete(uid);
+    },
+    loadState: async () => ({folders: {}}),
+    moves,
+    get fs() {
+      return {reader: {stat: async path => ({
+        exists: true,
+        kind: 'file',
+        lastModified: mtimes.get(Number(String(path).split('/').pop())) ?? 0
+      })}};
+    }
+  };
+}
+
+{
+  const MOVE = {id: 'm', enabled: true, accountId: ACC.id, action: 'move',
+    query: 'shipme', folder: 'Zoo', createFolder: false};
+  const recent = Date.now() - 1000;   // a realistic watermark: 1s ago
+  const fresh = new Map([[1, Date.now() - 500]]);   // landed after it
+
+  // 1. watermark 0 → initialize the window, sweep nothing
+  let store = sweepStore(fresh);
+  await _test.runSweep({kind: 'sync', account: ACC, filters: [MOVE], sweepAt: 0},
+    store, ACC, new Set(), () => {});
+  const init = ofKind('sync-sweep').at(-1);
+  assert.equal(init?.initialized, true, 'a missing watermark initializes');
+  assert.ok(Number(init?.sweepAt) > 0, 'the initialized stamp is a real time');
+  assert.equal(store.moves.length, 0, 'initialization moves nothing');
+
+  // 2. a watermark + candidates in the window → swept and advanced
+  store = sweepStore(fresh);
+  const audit = [];
+  await _test.runSweep({kind: 'sync', account: ACC, filters: [MOVE], sweepAt: recent},
+    store, ACC, new Set(), e => audit.push(e));
+  const swept = ofKind('sync-sweep').at(-1);
+  assert.equal(swept?.counted, 1, 'the fresh file is in the window');
+  assert.equal(swept?.moved, 1, 'the sweep moved the match');
+  assert.deepEqual(store.moves, [{dir: 'INBOX', dest: 'Zoo', uid: 1}]);
+  assert.ok(audit.some(e => e.decision === 'sweep-ran'),
+    'the sweep outcome lands in the audit');
+  assert.ok(audit.some(e => e.kind === 'moved'),
+    'per-message sweep events land in the audit');
+
+  // 3. a bare job (no filters) defers: candidates stay in the window
+  store = sweepStore(fresh);
+  const before = ofKind('sync-sweep').length;
+  await _test.runSweep({kind: 'sync', account: ACC, filters: null, sweepAt: recent},
+    store, ACC, new Set(), () => {});
+  assert.equal(ofKind('sync-sweep').length, before,
+    'a deferred sweep advances nothing');
+  assert.equal(store.moves.length, 0, 'a deferred sweep moves nothing');
+
+  // 3b. the deferred window is capped: a watermark older than seven days
+  //     advances WITHOUT filtering (an account with no filters must not
+  //     hand its first filter a months-old mass-move)
+  store = sweepStore(fresh);
+  const weekOld = Date.now() - 8 * 24 * 60 * 60 * 1000;
+  const expiredBefore = ofKind('sync-sweep').length;
+  const audit2 = [];
+  await _test.runSweep({kind: 'sync', account: ACC, filters: null, sweepAt: weekOld},
+    store, ACC, new Set(), e => audit2.push(e));
+  assert.equal(ofKind('sync-sweep').length, expiredBefore + 1,
+    'the expired window advances (a sync-sweep goes out)');
+  assert.equal(ofKind('sync-sweep').at(-1)?.expired, true,
+    'the advance is marked as a window expiry');
+  assert.equal(store.moves.length, 0, 'an expired window moves nothing');
+  assert.ok(audit2.some(e => e.decision === 'sweep-expired'),
+    'the expiry lands in the audit');
+
+  // 4. dry and discard jobs never sweep
+  store = sweepStore(fresh);
+  await _test.runSweep({kind: 'dry', account: ACC, filters: [MOVE], sweepAt: recent},
+    store, ACC, new Set(), () => {});
+  await _test.runSweep({kind: 'discard', account: ACC, filters: [MOVE], sweepAt: recent},
+    store, ACC, new Set(), () => {});
+  assert.equal(ofKind('sync-sweep').at(-1)?.counted, 1,
+    'the last broadcast is still test 3\'s — dry/discard swept nothing');
+  assert.equal(store.moves.length, 0, 'dry/discard jobs move nothing');
+
+  // 5. every session broadcasts its log tail (the NB1/NB2 no-bridge runs
+  // above included) — the reconstructable trace of a panel-less run
+  const tail = ofKind('sync-run-log').find(m => m?.rid === 'NB1');
+  assert.ok(tail, 'the no-bridge run\'s log tail was broadcast');
+  assert.equal(tail?.accountId, ACC.id, 'the tail keys the account');
+  assert.ok(Array.isArray(tail?.lines), 'the tail carries log lines');
+
+  ok('the filter audit + sweep: init, sweep+advance, defer, dry/discard, run tail');
 }
 
 console.log('offscreen.test: all assertions passed');

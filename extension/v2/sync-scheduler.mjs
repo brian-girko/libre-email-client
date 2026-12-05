@@ -123,6 +123,7 @@ import {loadAccounts, decryptPassword, loadGatePrefs} from '/data/sync/client/ac
 import {delimiterFor} from '/data/sync/client/delimiter.mjs';
 import {loadIgnores} from '/data/sync/ignore.mjs';
 import {loadFilters} from '/data/sync/filters/route.mjs';
+import {recordRun, sweepWatermark} from '/data/sync/audit.mjs';
 import {getNeeded} from '/dirty.mjs';
 
 const ENABLED = 'sync.auto.enabled';
@@ -407,6 +408,20 @@ async function submitJob(msg) {
   if (!await ensure('sync')) {
     throw new Error('the shared offscreen document would not come up');
   }
+  // the run header lands in the persistent audit before the engine
+  // answers: what this automated submission actually carried (see
+  // data/sync/audit.mjs — 0 filters here is a storage failure, and the
+  // audit says so)
+  recordRun({
+    rid: msg?.rid ?? null,
+    accountId: msg?.account?.id ?? null,
+    slug: msg?.account?.slug ?? null,
+    kind: msg?.kind ?? null,
+    filterCount: Array.isArray(msg?.filters) ? msg.filters.length : 0,
+    bare: false,
+    sweepAt: Number(msg?.sweepAt) || 0,
+    source: 'scheduler'
+  }).catch(() => {});
   const res = await chrome.runtime.sendMessage(msg)
     .catch(e => { throw new Error(e?.message || String(e)); });
   if (!res) {
@@ -503,6 +518,9 @@ function jobDirty(alarm) {
     // the delimiter rides along too (no chrome.storage offscreen-side):
     // the engine seeds its store with the server's hierarchy spelling
     const delimiter = await delimiterFor(acc).catch(() => null);
+    // the sweep watermark rides along (no chrome.storage offscreen-side):
+    // the engine re-filters every INBOX message landed since it
+    const sweepAt = await sweepWatermark(acc.id).catch(() => 0);
     // no scheduler-side clear after the ack: the engine's acceptance
     // broadcast is the one clear path — a second wipe here would erase
     // marks re-stamped after acceptance
@@ -520,7 +538,8 @@ function jobDirty(alarm) {
       // has no chrome.storage): a headless answer follows the saved
       // 'Purge from server' / 'Drop local dir' choice
       ...(prefs ? {prefs} : {}),
-      ...(ignores.length ? {ignores} : {})
+      ...(ignores.length ? {ignores} : {}),
+      ...(sweepAt ? {sweepAt} : {})
     });
     if (res.started === false) {
       if (res.reason === 'stopping') {
@@ -626,6 +645,9 @@ async function buildFullJob(acc, passValue) {
     loadGatePrefs().catch(() => null),
     loadIgnores(acc).catch(() => [])
   ]);
+  // the sweep watermark rides along like the filters do: the engine
+  // re-filters every INBOX message that landed since it
+  const sweepAt = await sweepWatermark(acc.id).catch(() => 0);
   if (list.length) {
     payload.filters = list;
   }
@@ -634,6 +656,9 @@ async function buildFullJob(acc, passValue) {
   }
   if (ignores.length) {
     payload.ignores = ignores;
+  }
+  if (sweepAt) {
+    payload.sweepAt = sweepAt;
   }
   return payload;
 }
@@ -872,6 +897,8 @@ function syncBadgeDirs(cause) {
         const ignores = await loadIgnores(acc).catch(() => []);
         // the delimiter rides along (no chrome.storage offscreen-side)
         const delimiter = await delimiterFor(acc).catch(() => null);
+        // the sweep watermark rides along (no chrome.storage offscreen-side)
+        const sweepAt = await sweepWatermark(acc.id).catch(() => 0);
         const res = await submitJob({
           type: 'sync-job',
           rid: rid('badge-dirs'),
@@ -880,7 +907,8 @@ function syncBadgeDirs(cause) {
           dirs,
           ...(list.length ? {filters: list} : {}),
           ...(prefs ? {prefs} : {}),
-          ...(ignores.length ? {ignores} : {})
+          ...(ignores.length ? {ignores} : {}),
+          ...(sweepAt ? {sweepAt} : {})
         });
         // no scheduler-side clear after the ack: the engine's acceptance
         // broadcast is the one clear path (see jobDirty) — a second wipe

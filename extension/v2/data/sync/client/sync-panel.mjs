@@ -1068,6 +1068,16 @@ export function initSyncPanel(syncView, promptEl, opts = {}) {
     }
     else {
       syncView.setStatus(null);
+      if (kind !== 'discard') {
+        // the unfiltered-run notice: this panel's own submissions are the
+        // ONE bare submitter (its filter row stays manual) — new INBOX
+        // mail this run pulls is routed by no filter here, and the
+        // engine's sweep filters it on the next filtered run instead
+        syncView.localNote(
+          'this run runs unfiltered (the panel keeps filters manual) — ' +
+          'new INBOX mail it pulls is filtered by the next filtered run',
+          'hint');
+      }
       if (kind === 'sync-dirs') {
         // the store self-clears the picked dirs at enqueue: re-read now
         // so the suggested line empties (and the button disables) at once
