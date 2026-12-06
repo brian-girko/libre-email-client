@@ -32,6 +32,13 @@
 // Key layout in chrome.storage.local:
 //   sync.filterAudit      → ring of the newest AUDIT_CAP records
 //   sync.runLogs          → ring of the newest RUNLOGS_CAP run tails
+//                           (RECORDED ONLY WHILE OPTED IN — the options
+//                           page's 'Include run logs' switch,
+//                           sync.runLogs.enabled, default off; a
+//                           disabled gate DROPS the broadcast and
+//                           touches nothing stored — deleting the tails
+//                           is the options page's Clear logs button,
+//                           the same explicit path the records use)
 //   filter.sweepAt.<id>   → the account's sweep watermark (epoch ms),
 //                           stamped from the engine's 'sync-sweep'
 //                           broadcast and read back into every job
@@ -44,6 +51,7 @@
 const AUDIT_KEY = 'sync.filterAudit';
 const AUDIT_CAP = 500;          // newest records kept
 const RUNLOGS_KEY = 'sync.runLogs';
+const RUNLOGS_ENABLED_KEY = 'sync.runLogs.enabled';
 const RUNLOGS_CAP = 5;          // newest run tails kept
 const RUNLOG_LINES = 120;       // log lines kept per run
 const ENTRIES_CAP = 200;        // per-message entries kept per run
@@ -122,12 +130,26 @@ async function recordEntries({rid = null, accountId = null, slug = null,
   await writeRing(AUDIT_KEY, records, AUDIT_CAP);
 }
 
-/** the engine's log tail for one run (engine broadcast → storage) */
+/** the engine's log tail for one run (engine broadcast → storage).
+ *  Recording is OPT-IN: the options page's 'Include run logs' switch
+ *  (sync.runLogs.enabled, default off) gates it — tails are debug data,
+ *  not bookkeeping. A closed gate DROPS the broadcast and leaves the
+ *  stored ring alone: what a switch-off does NOT do is delete — the
+ *  tails (like the records) leave only through the options page's Clear
+ *  logs button, the user's explicit call. The read is fresh per call,
+ *  like every other preference this extension consults. */
 async function recordRunLog({rid = null, accountId = null, slug = null,
   kind = null, lines = null} = {}) {
   if (!Array.isArray(lines) || !lines.length) {
     return;
   }
+  try {
+    const res = await chrome.storage.local.get(RUNLOGS_ENABLED_KEY);
+    if (res?.[RUNLOGS_ENABLED_KEY] !== true) {
+      return;
+    }
+  }
+  catch {}
   const runs = await readRing(RUNLOGS_KEY);
   // one tail per rid: a re-broadcast (a retry path) replaces the old one
   const index = runs.findIndex(r => r?.rid && r.rid === rid);
@@ -176,4 +198,25 @@ async function sweepWatermark(idOrSlug) {
   return 0;
 }
 
-export {recordRun, recordEntries, recordRunLog, sweepWatermark};
+/**
+ * Deletes everything the audit box renders: the records ring (run
+ * headers + per-message decisions) AND the run-log tails ring. The
+ * sweep watermark (filter.sweepAt.<id>) is functional sync state, not a
+ * log — untouched; so is the sync.runLogs.enabled switch. Returns the
+ * deleted counts for the caller's status line (a failed read answers
+ * zeros — the removal is what matters).
+ */
+async function clearLogs() {
+  let records = 0;
+  let tails = 0;
+  try {
+    const res = await chrome.storage.local.get([AUDIT_KEY, RUNLOGS_KEY]);
+    records = Array.isArray(res?.[AUDIT_KEY]) ? res[AUDIT_KEY].length : 0;
+    tails = Array.isArray(res?.[RUNLOGS_KEY]) ? res[RUNLOGS_KEY].length : 0;
+  }
+  catch {}
+  await chrome.storage.local.remove([AUDIT_KEY, RUNLOGS_KEY]).catch(() => {});
+  return {records, tails};
+}
+
+export {clearLogs, recordRun, recordEntries, recordRunLog, sweepWatermark};

@@ -26,6 +26,7 @@ import {
   getFiltersFrom,
   saveFiltersTo
 } from '/data/sync/filters/route.mjs';
+import {clearLogs} from '/data/sync/audit.mjs';
 
 const MASTER_HASH = 'master.hash';
 const MASTER_PASS = 'master.pass';
@@ -736,7 +737,8 @@ async function loadGlobalPrefs() {
     'sync.auto.fullInterval': 900,
     'sync.auto.dirtyEnabled': true,
     'sync.auto.dirtyDelay': 60,
-    'sync.auto.idleEnabled': true
+    'sync.auto.idleEnabled': true,
+    'sync.runLogs.enabled': false
   });
   storageOpfsEl.checked = res['storage.mode'] !== MODE_EXTERNAL;
   storageExternalEl.checked = res['storage.mode'] === MODE_EXTERNAL;
@@ -765,6 +767,8 @@ async function loadGlobalPrefs() {
   syncDirtyEnabledEl.checked = res['sync.auto.dirtyEnabled'] !== false;
   syncDirtyDelayEl.value = Math.max(10, Number(res['sync.auto.dirtyDelay']) || 60);
   syncIdleEnabledEl.checked = res['sync.auto.idleEnabled'] !== false;
+  // the filter audit's run-log switch: recording is opt-in (default off)
+  auditShowLogsEl.checked = res['sync.runLogs.enabled'] === true;
   updateSyncAutoUi();
   updateWsUrlState();
   updateStorageUi(); // async status line: no await, it lands when the query returns
@@ -1786,6 +1790,7 @@ const auditListEl = document.getElementById('audit-list');
 const auditStatusEl = document.getElementById('audit-status');
 const auditRefreshBtn = document.getElementById('audit-refresh');
 const auditCopyBtn = document.getElementById('audit-copy');
+const auditClearBtn = document.getElementById('audit-clear');
 const auditShowLogsEl = document.getElementById('audit-show-logs');
 
 const AUDIT_LABELS = {
@@ -1904,7 +1909,58 @@ async function renderAudit() {
 }
 
 auditRefreshBtn.addEventListener('click', () => renderAudit());
-auditShowLogsEl.addEventListener('change', () => renderAudit());
+// the switch IS the recording gate (audit.mjs reads sync.runLogs.enabled
+// per broadcast): persist it immediately — the audit box has no Save
+// button. It only gates RECORDING; what is already stored stays until
+// the Clear logs button deletes it (the user's explicit call).
+auditShowLogsEl.addEventListener('change', async () => {
+  const on = auditShowLogsEl.checked;
+  try {
+    await chrome.storage.local.set({['sync.runLogs.enabled']: on});
+  }
+  catch (e) {
+    auditStatusEl.textContent = 'run-log switch not saved: ' + (e?.message || e);
+    return;
+  }
+  renderAudit();
+});
+
+// Clear logs: one confirm, then BOTH stored rings leave — the audit
+// records (run headers + per-message decisions) and the run-log tails.
+// The sweep watermark is functional sync state, not a log; clearLogs()
+// in audit.mjs leaves it alone. Esc/Cancel keep everything; with
+// nothing stored there is no dialog at all.
+auditClearBtn.addEventListener('click', async () => {
+  const res = await chrome.storage.local
+    .get(['sync.filterAudit', 'sync.runLogs'])
+    .catch(() => ({}));
+  const records = Array.isArray(res['sync.filterAudit']) ? res['sync.filterAudit'].length : 0;
+  const tails = Array.isArray(res['sync.runLogs']) ? res['sync.runLogs'].length : 0;
+  if (!records && !tails) {
+    auditStatusEl.textContent = 'Nothing stored to delete';
+    return;
+  }
+  let answer = 'keep';
+  if (promptEl) {
+    try {
+      answer = await promptEl.askChoice(
+        'Delete every stored filter audit record and run log tail?',
+        [{value: 'delete', label: 'Delete all logs'},
+         {value: 'keep', label: 'Keep them'}]);
+    }
+    catch {
+      answer = 'keep';   // Esc / Cancel: nothing is deleted
+    }
+  }
+  if (answer !== 'delete') {
+    auditStatusEl.textContent = 'Nothing deleted';
+    return;
+  }
+  await clearLogs();
+  renderAudit();
+  auditStatusEl.textContent = 'Deleted ' + records + ' record(s) and ' +
+    tails + ' run log tail(s)';
+});
 
 auditCopyBtn.addEventListener('click', async () => {
   try {

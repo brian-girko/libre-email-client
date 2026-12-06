@@ -329,7 +329,7 @@ class ListView extends HTMLElement {
         .grid {
           flex: 1 0 auto;
           display: grid;
-          grid-template-columns: auto auto auto auto auto clamp(calc(88px * var(--font-scale, 1)), 20%, calc(180px * var(--font-scale, 1))) minmax(0, 1fr) max-content;
+          grid-template-columns: auto auto auto auto clamp(calc(88px * var(--font-scale, 1)), 20%, calc(180px * var(--font-scale, 1))) minmax(0, 1fr) max-content;
           align-content: start;
           align-items: center;
           padding: calc(4px * var(--font-scale, 1));
@@ -2060,10 +2060,12 @@ class ListView extends HTMLElement {
     const sender = document.createElement('span');
     sender.className = 'sender';
     sender.textContent = senderName(thread.from);
+    sender.title = sender.textContent;
 
     const title = document.createElement('span');
     title.className = 'title';
     title.textContent = thread.subject || '(no subject)';
+    title.title = title.textContent;
 
     const date = document.createElement('span');
     date.className = 'date';
@@ -2163,10 +2165,12 @@ class ListView extends HTMLElement {
     const sender = document.createElement('span');
     sender.className = 'sender';
     sender.textContent = senderName(item.from);
+    sender.title = sender.textContent;
 
     const title = document.createElement('span');
     title.className = 'title';
     title.textContent = item.subject || '(no subject)';
+    title.title = title.textContent;
 
     const date = document.createElement('span');
     date.className = 'date';
