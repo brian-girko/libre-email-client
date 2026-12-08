@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "version": "0.3.1",
+  "version": "0.3.2",
   "name": "Libre Email Client",
   "description": "A powerful in-browser IMAP email client",
   "homepage_url": "https://webextension.org/listing/libre-email-client.html",
