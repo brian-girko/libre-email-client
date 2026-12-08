@@ -1,4 +1,5 @@
 import postalMime from '/core/parser/postal-mime.mjs';
+import {analyzeSender} from '../sender-analysis.mjs';
 import './star-toggle.js';
 
 const dateTimeFormat = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle: 'short'});
@@ -109,6 +110,7 @@ class EmailView extends HTMLElement {
   #urls = [];
   #observer = null;
   #parseToken = 0;
+  #raw = null;
   #status;
   #statusText;
   #chips;
@@ -116,6 +118,11 @@ class EmailView extends HTMLElement {
   #star;
   #trash;
   #archive;
+  #eml;
+  #investigate;
+  #probe;
+  #envelope;
+  #report = null;
 
   constructor() {
     super();
@@ -186,6 +193,22 @@ class EmailView extends HTMLElement {
           text-overflow: ellipsis;
           white-space: nowrap;
         }
+        .envelope {
+          display: block;
+          font-size: calc(13px * var(--font-scale, 1));
+          line-height: 1.4;
+          color: var(--dim, #8a8f98);
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          cursor: pointer;
+        }
+        .envelope:hover {
+          text-decoration: underline;
+        }
+        .envelope.mismatch {
+          color: light-dark(#9a6700, #d9a62e);
+        }
         .date {
           flex: none;
         }
@@ -193,6 +216,7 @@ class EmailView extends HTMLElement {
           display: block;
           font-size: calc(13px * var(--font-scale, 1));
           line-height: 1.4;
+          color: var(--dim, #8a8f98);
           overflow: hidden;
           text-overflow: ellipsis;
           white-space: nowrap;
@@ -221,6 +245,8 @@ class EmailView extends HTMLElement {
           align-items: center;
           gap: calc(4px * var(--font-scale, 1));
         }
+        .eml,
+        .investigate,
         .trash,
         .archive {
           flex: none;
@@ -237,10 +263,14 @@ class EmailView extends HTMLElement {
           border-radius: var(--radius, 10px);
           cursor: pointer;
         }
+        .eml:hover,
+        .investigate:hover,
         .trash:hover,
         .archive:hover {
           border-color: var(--dim, #8a8f98);
         }
+        .eml svg,
+        .investigate svg,
         .trash svg {
           width: calc(16px * var(--font-scale, 1));
           height: calc(16px * var(--font-scale, 1));
@@ -252,6 +282,96 @@ class EmailView extends HTMLElement {
           height: calc(16px * var(--font-scale, 1));
           fill: currentColor;
           stroke: none;
+        }
+        .probe {
+          flex: none;
+          padding: calc(10px * var(--font-scale, 1)) calc(12px * var(--font-scale, 1));
+          border-bottom: 1px solid var(--line, #d9dce1);
+          font-size: calc(13px * var(--font-scale, 1));
+          line-height: 1.5;
+        }
+        .probe .summary {
+          margin: 0 0 8px;
+          font-weight: 600;
+        }
+        .probe .summary.fail {
+          color: light-dark(#b3261e, #f2b8b5);
+        }
+        .probe .summary.warn {
+          color: light-dark(#9a6700, #d9a62e);
+        }
+        .probe .rows {
+          margin: 0;
+          padding: 0;
+          list-style: none;
+          display: grid;
+          gap: 2px;
+        }
+        .probe .rows li {
+          display: flex;
+          align-items: baseline;
+          gap: calc(8px * var(--font-scale, 1));
+          min-width: 0;
+        }
+        .probe .dot {
+          flex: none;
+          align-self: flex-start;
+          margin-top: calc(5px * var(--font-scale, 1));
+          width: 8px;
+          height: 8px;
+          border-radius: 50%;
+        }
+        .probe .dot.ok {
+          background: light-dark(#1a7f37, #3fb950);
+        }
+        .probe .dot.info {
+          background: var(--dim, #8a8f98);
+        }
+        .probe .dot.warn {
+          background: light-dark(#9a6700, #d9a62e);
+        }
+        .probe .dot.fail {
+          background: light-dark(#b3261e, #f2b8b5);
+        }
+        .probe .label {
+          flex: none;
+          width: 13ch;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          color: var(--dim, #8a8f98);
+        }
+        .probe .cell {
+          min-width: 0;
+          display: flex;
+          flex-direction: column;
+        }
+        .probe .value {
+          min-width: 0;
+          overflow-wrap: anywhere;
+        }
+        .probe .note {
+          color: var(--dim, #8a8f98);
+        }
+        .probe .chain {
+          margin-top: 8px;
+        }
+        .probe .chain summary {
+          cursor: pointer;
+          color: var(--dim, #8a8f98);
+          user-select: none;
+        }
+        .probe .chain pre {
+          margin: 6px 0 0;
+          padding: 8px;
+          border: 1px solid var(--line, #d9dce1);
+          border-radius: var(--radius, 10px);
+          background: var(--bg, #f5f6f8);
+          font: calc(11px * var(--font-scale, 1))/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+          max-height: 160px;
+          overflow: auto;
+          white-space: pre-wrap;
+          overflow-wrap: anywhere;
         }
         .chips {
           display: flex;
@@ -313,14 +433,25 @@ class EmailView extends HTMLElement {
           <div class="subject"></div>
           <div class="line"><span class="from"></span><span class="date"></span></div>
           <span class="to"></span>
+          <span class="envelope" hidden></span>
         </div>
         <div class="actions">
           <star-toggle class="star" accesskey="f" title="Flag (F)" aria-label="Flag message"></star-toggle>
+          <button class="eml" type="button" accesskey="v" title="Download message (V)" aria-label="Download message (.eml)" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg></button>
+          <button class="investigate" type="button" accesskey="i" title="Investigate sender (I)" aria-label="Investigate real sender" aria-expanded="false" aria-controls="sender-probe" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7 14 5 12 5 9.5S7 5 9.5 5 14 7 14 9.5 12 14 9.5 14z"/></svg></button>
           <button class="trash" type="button" accesskey="h" title="Trash (H)" aria-label="Trash"><svg viewBox="0 0 1024 1024" aria-hidden="true"><path d="M 160,256 H 96 C 78.326876,256 64.000014,241.67311 64.000014,224 64.000014,206.32689 78.326876,192 96,192 H 352 V 95.936 c 0,-17.673112 14.32689,-32 32,-32 h 256 c 17.67311,0 32,14.326888 32,32 V 192 h 256 c 17.67312,0 31.99999,14.32689 31.99999,32 0,17.67311 -14.32687,32 -31.99999,32 h -64 v 672 c 0,17.67311 -14.32689,32 -32,32 H 192 c -17.67311,0 -32,-14.32689 -32,-32 z M 608,192 V 128 H 416 v 64 z M 239.36,880.64 H 784.64 V 271.36 H 239.36 Z M 416,768 c -17.67311,0 -32,-14.32689 -32,-32 V 416 c 0,-17.67312 14.32689,-31.99999 32,-31.99999 17.67311,0 32,14.32687 32,31.99999 v 320 c 0,17.67311 -14.32689,32 -32,32 z m 192,0 c -17.67311,0 -32,-14.32689 -32,-32 V 416 c 0,-17.67312 14.32689,-31.99999 32,-31.99999 17.67311,0 32,14.32687 32,31.99999 v 320 c 0,17.67311 -14.32689,32 -32,32 z"/></svg></button>
           <button class="archive" type="button" accesskey="c" title="Archive (C)" aria-label="Archive"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 10C7.44772 10 7 10.4477 7 11C7 11.5523 7.44772 12 8 12H16C16.5523 12 17 11.5523 17 11C17 10.4477 16.5523 10 16 10H8Z"/><path fill-rule="evenodd" clip-rule="evenodd" d="M23 4C23 2.34315 21.6569 1 20 1H4C2.34315 1 1 2.34315 1 4V5C1 6.30622 1.83481 7.41746 3 7.82929V20C3 21.6569 4.34315 23 6 23H18C19.6569 23 21 21.6569 21 20V7.82929C22.1652 7.41746 23 6.30622 23 5V4ZM20 6H4C3.44772 6 3 5.55228 3 5V4C3 3.44772 3.44772 3 4 3H20C20.5523 3 21 3.44772 21 4V5C21 5.55228 20.5523 6 20 6ZM5 20V8H19V20C19 20.5523 18.5523 21 18 21H6C5.44772 21 5 20.5523 5 20Z"/></svg></button>
         </div>
         <button class="close" type="button" accesskey="o" title="Close (O)" aria-label="Close">×</button>
       </header>
+      <section class="probe" id="sender-probe" hidden>
+        <p class="summary"></p>
+        <ul class="rows"></ul>
+        <details class="chain">
+          <summary>Received chain</summary>
+          <pre></pre>
+        </details>
+      </section>
       <div class="chips" hidden></div>
       <div class="status"><p></p></div>
       <div class="body"></div>`;
@@ -331,6 +462,10 @@ class EmailView extends HTMLElement {
     this.#star = root.querySelector('.star');
     this.#trash = root.querySelector('.trash');
     this.#archive = root.querySelector('.archive');
+    this.#eml = root.querySelector('.eml');
+    this.#investigate = root.querySelector('.investigate');
+    this.#probe = root.querySelector('.probe');
+    this.#envelope = root.querySelector('.envelope');
     this.#star.addEventListener('star', e => {
       e.stopPropagation();
       this.dispatchEvent(new CustomEvent('star', {
@@ -352,6 +487,25 @@ class EmailView extends HTMLElement {
         bubbles: true,
         composed: true
       }));
+    });
+    this.#eml.addEventListener('click', () => {
+      if (this.#raw) {
+        this.#saveFile(this.#raw, this.#uid + '.eml', 'message/rfc822');
+      }
+    });
+    this.#investigate.addEventListener('click', () => {
+      if (this.#probe.hidden) {
+        this.#showProbe();
+      }
+      else {
+        this.#probe.hidden = true;
+        this.#investigate.setAttribute('aria-expanded', 'false');
+      }
+    });
+    this.#envelope.addEventListener('click', () => {
+      // the mismatch whisper is a shortcut INTO the evidence; closing
+      // stays the investigate button's job
+      this.#showProbe();
     });
     root.querySelector('.subject').textContent = 'Loading...';
     this.#statusText.textContent = 'Loading...';
@@ -404,6 +558,14 @@ class EmailView extends HTMLElement {
   }
 
   set raw(bytes) {
+    this.#raw = bytes;
+    this.#eml.hidden = false;
+    // a fresh parse may flip the verdict: fold the panel and take the
+    // button away until #renderEmail succeeds again
+    this.#probe.hidden = true;
+    this.#investigate.hidden = true;
+    this.#investigate.setAttribute('aria-expanded', 'false');
+    this.#envelope.hidden = true;
     const token = ++this.#parseToken;
     (async () => {
       try {
@@ -437,14 +599,38 @@ class EmailView extends HTMLElement {
       URL.revokeObjectURL(url);
     }
     this.#urls = [];
+    this.#raw = null;
+    this.#report = null;
+    this.#probe.hidden = true;
+    this.#investigate.setAttribute('aria-expanded', 'false');
   }
 
   #renderEmail(email) {
     const root = this.shadowRoot;
+    this.#report = analyzeSender(email);
+    this.#investigate.hidden = false;
     root.querySelector('.subject').textContent = (email.subject || '').trim() || '(no subject)';
-    root.querySelector('.from').textContent = formatAddress(email.from);
+    root.querySelector('.from').textContent = 'From: ' + formatAddress(email.from);
+    // the envelope sender is the truth; surface it when it walks away
+    // from the claimed From (the probe panel grades how damning that is)
+    const env = this.#report.envelope;
+    const claimed = this.#report.from;
+    const differs = env && claimed && env.address.trim().toLowerCase() !== claimed.address.trim().toLowerCase();
+    this.#envelope.hidden = !differs;
+    if (differs) {
+      this.#envelope.textContent = 'Envelope: ' + env.display;
+      this.#envelope.title = 'Actual envelope sender (Return-Path) — claimed From: ' + claimed.address
+        + (env.scheme === 'srs' ? '; envelope rewritten by SRS via ' + env.via
+          : env.scheme === 'caf' ? '; envelope rewritten by Google forwarding' : '');
+      // recognized forwarder aliases are routine and stay grey; a foreign
+      // envelope origin with no innocent explanation is the amber case —
+      // the SRS decode keeps the real-sender mismatch (hgfryn.top-style
+      // relays) loud while Gmail-style forwarding reads as plain info
+      this.#envelope.classList.toggle('mismatch',
+        env.scheme !== 'caf' && !!claimed.domain && !!env.effectiveDomain && env.effectiveDomain !== claimed.domain);
+    }
     const to = formatAddressList(email.to);
-    root.querySelector('.to').textContent = to ? 'to: ' + to : '';
+    root.querySelector('.to').textContent = to ? 'To: ' + to : '';
     const d = email.date;
     root.querySelector('.date').textContent = d
       ? dateTimeFormat.format(d instanceof Date ? d : new Date(d))
@@ -472,7 +658,7 @@ class EmailView extends HTMLElement {
       if (a.content) {
         chip.title = chip.textContent + ' - double-click to download';
         chip.style.cursor = 'pointer';
-        chip.addEventListener('dblclick', () => this.#download(a));
+        chip.addEventListener('dblclick', () => this.#saveFile(a.content, a.filename || 'attachment', a.mimeType));
       }
       else {
         chip.title = chip.textContent;
@@ -559,15 +745,53 @@ class EmailView extends HTMLElement {
     this.#body.append(iframe);
   }
 
-  #download(a) {
-    const url = URL.createObjectURL(new Blob([a.content], {type: a.mimeType || 'application/octet-stream'}));
+  #saveFile(content, filename, mime) {
+    const url = URL.createObjectURL(new Blob([content], {type: mime || 'application/octet-stream'}));
     const link = document.createElement('a');
     link.href = url;
-    link.download = a.filename || 'attachment';
+    link.download = filename;
     this.shadowRoot.append(link);
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
+  }
+
+  #showProbe() {
+    if (this.#probe.hidden) {
+      this.#renderProbe();
+      this.#probe.hidden = false;
+      this.#investigate.setAttribute('aria-expanded', 'true');
+    }
+  }
+
+  #renderProbe() {
+    const panel = this.#probe;
+    panel.querySelector('.summary').textContent = this.#report.summary;
+    panel.querySelector('.summary').className = 'summary ' + this.#report.level;
+    panel.querySelector('.rows').replaceChildren(...this.#report.checks.map(c => {
+      const li = document.createElement('li');
+      const dot = document.createElement('span');
+      dot.className = 'dot ' + c.level;
+      const label = document.createElement('span');
+      label.className = 'label';
+      label.textContent = c.label;
+      const cell = document.createElement('span');
+      cell.className = 'cell';
+      const value = document.createElement('span');
+      value.className = 'value';
+      value.textContent = c.value;
+      cell.append(value);
+      if (c.note) {
+        const note = document.createElement('span');
+        note.className = 'note';
+        note.textContent = c.note;
+        cell.append(note);
+      }
+      li.append(dot, label, cell);
+      return li;
+    }));
+    panel.querySelector('.chain pre').textContent =
+      this.#report.received.join('\n\n') || '(no Received headers)';
   }
 
   #render() {

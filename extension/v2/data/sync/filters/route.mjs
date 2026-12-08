@@ -62,8 +62,11 @@ function htmlToText(html) {
  * view never sees (Delivered-To, X-Original-To, List-Id — Bcc and list
  * delivery). When the message has no text part the HTML body stands in
  * for bodyText, stripped of tags (contains-matching works the same).
+ * The header list rides along as `headers` ({key lowercased, value}) so
+ * header:-term matching sees every header — X-Spam-Flag included.
  * @param {Uint8Array} raw
- * @returns {Promise<{ok: true, msg: {subject, from, to, bodyText},
+ * @returns {Promise<{ok: true, msg: {subject, from, to, bodyText,
+ *            headers: Array<{key: string, value: string}>},
  *            parsed: object} | {ok: false, reason: string}>}
  */
 export async function parseMessage(raw) {
@@ -89,13 +92,20 @@ export async function parseMessage(raw) {
     .filter(Boolean)
     .concat(envelope)
     .join(', ');
+  // headers ride along for header:-term matching (query.mjs): keys are
+  // trimmed and lowercased (the tokenizer lowercases the term's NAME to
+  // match), values verbatim — postal-mime already unfolds them
+  const headers = (parsed.headers ?? [])
+    .filter(h => h && typeof h === 'object')
+    .map(h => ({key: String(h.key ?? '').trim().toLowerCase(), value: String(h.value ?? '')}));
   const msg = {
     subject: String(parsed.subject ?? ''),
     from,
     to,
     bodyText: typeof parsed.text === 'string' && parsed.text.trim()
       ? parsed.text
-      : htmlToText(parsed.html)
+      : htmlToText(parsed.html),
+    headers
   };
   return {ok: true, msg, parsed};
 }

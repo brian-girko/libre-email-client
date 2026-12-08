@@ -325,4 +325,39 @@ const BOTH = message({from: 'x@example.com', subject: 'guardme and shipme'});
   assert.equal(events[0].filterNo, 1);
 }
 
+// 11. header: term end-to-end: a server-flagged spam message (X-Spam-Flag:
+//     YES) routes by its header alone — no subject/body text needed
+{
+  const spam = new TextEncoder().encode(
+    'From: bait@example.com\r\nTo: me@example.com\r\nSubject: win big\r\n' +
+    'X-Spam-Flag: YES\r\n\r\nbody\r\n');
+  const SPAM_MOVE = {id: 'sp', enabled: true, accountId: '', action: 'move',
+    query: 'header:X-Spam-Flag: yes', folder: 'Junk', createFolder: false};
+
+  const routed = await routeMessage(spam, {filters: [SPAM_MOVE]});
+  assert.equal(routed.matched, true, 'X-Spam-Flag: YES matches header:X-Spam-Flag: yes');
+  assert.equal(routed.action, 'move');
+  assert.equal(routed.folder, 'Junk');
+
+  // both halves are case-insensitive: the stored query may spell YES/Yes
+  const upper = await routeMessage(spam, {filters: [
+    {...SPAM_MOVE, id: 'sp2', query: 'header:x-spam-flag: YES'}]});
+  assert.equal(upper.matched, true);
+
+  // a clean message never matches, and the header value does not leak
+  // into bare-word matching
+  const clean = message({from: 'boss@example.com', subject: 'plain hello'});
+  assert.equal((await routeMessage(clean, {filters: [SPAM_MOVE]})).matched, false);
+  assert.equal((await routeMessage(spam, {filters: [
+    {...SPAM_MOVE, id: 'sp3', query: 'YES'}]})).matched, false);
+
+  // the full walk: the spam message renames into Junk, the clean one stays
+  const store = new MockStore({raws: [spam, clean], folders: {Junk: {}}});
+  const res = await runAllFilters(store, {
+    dir: 'INBOX', filters: [SPAM_MOVE], log: () => {}
+  });
+  assert.deepEqual(res, {candidates: 2, matched: 1, moved: 1, kept: 0});
+  assert.deepEqual(store.moves, [{dir: 'INBOX', dest: 'Junk', uid: 1}]);
+}
+
 console.log('run.test.mjs: all filter stop-action tests passed');
