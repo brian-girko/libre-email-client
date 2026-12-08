@@ -224,6 +224,10 @@ class TextViewer extends HTMLElement {
   attributeChangedCallback(name, _old, value) {
     if (name === 'placeholder') {
       this.#textarea.placeholder = value ?? '';
+      // re-size: the empty-state height depends on the placeholder's lines,
+      // and during upgrade the constructor's initial #sync ran before the
+      // attributes were delivered, so this is its first placeholder-aware pass
+      this.#syncSize();
     }
   }
 
@@ -257,8 +261,12 @@ class TextViewer extends HTMLElement {
     // border-box height: line count plus the textarea's own padding, so the
     // gutter (same paddings) and the text stay line-aligned; the absolutely
     // positioned textarea does not size its parent, so .body gets the same
-    // explicit size and drives .viewer's scrollable area and the highlight
-    const h = `calc(${this.#lineCount} * var(--tv-line) + 2 * var(--tv-pad-y))`;
+    // explicit size and drives .viewer's scrollable area and the highlight.
+    // an empty value still has to fit its placeholder, whose hard lines can
+    // outnumber the single line the value itself occupies
+    const phLines = this.#textarea.value ? 0 : this.#textarea.placeholder.split('\n').length;
+    const lines = Math.max(this.#lineCount, phLines);
+    const h = `calc(${lines} * var(--tv-line) + 2 * var(--tv-pad-y))`;
     // keep the floor in step with the width we hand out so successive
     // syncs during erasing/typing can still shrink it back
     this.#prevWidth = w;
